@@ -1831,6 +1831,7 @@ dialog::backdrop {
 </dialog>
 
 <dialog id="dlg-preview" closedby="any" aria-labelledby="dlg-preview-title">
+  <div id="preview-swipe-pill" class="swipe-back-pill" aria-hidden="true">‹ 关闭图片</div>
   <div id="preview-drag-handle" class="preview-drag-handle" title="按住上下拖动窗口位置（双击居中）" aria-label="拖动调整播放窗口上下位置">
     <span class="drag-pill" aria-hidden="true"></span>
   </div>
@@ -1991,6 +1992,7 @@ dialog::backdrop {
     }, { passive: false });
   }
   const previewStage = $('preview-stage');
+  const previewSwipePill = $('preview-swipe-pill');
   const previewFoot = $('preview-foot');
   const previewNav = $('preview-nav');
   const previewCounter = $('preview-counter');
@@ -3581,8 +3583,16 @@ dialog::backdrop {
     if (sbActive) resetSwipeBackPill();
   }, { passive: true });
 
+  let previewPushedHistory = false;
+  let ignoreNextPopstate = false;
+
   window.addEventListener('popstate', (ev) => {
+    if (ignoreNextPopstate) {
+      ignoreNextPopstate = false;
+      return;
+    }
     if (dlgPreview.open) {
+      previewPushedHistory = false;
       dlgPreview.close('cancel');
       return;
     }
@@ -4306,6 +4316,10 @@ dialog::backdrop {
     if (!dlgPreview.open) {
       openModal(dlgPreview);
       applyPreviewOffsetY(prefs.previewY || 0);
+      try {
+        history.pushState({ path: currentPath, preview: true }, '', location.hash || '#');
+        previewPushedHistory = true;
+      } catch {}
     }
     renderPreviewItem(item);
   }
@@ -4444,15 +4458,69 @@ dialog::backdrop {
     else if (e.key === 'ArrowRight') { e.preventDefault(); stepMedia(1); }
   });
 
-  // Mobile swipe left/right to switch images
+  // Mobile swipe gestures inside preview:
+  // - Image scroll mode (or left-edge swipe in single-image mode): swipe left->right closes image viewer without leaving directory
+  // - Single-image mode (center swipe): swipe left/right switches prev/next image
   let touchStartX = 0;
   let touchStartY = 0;
+  let imgCloseSwipeActive = false;
+  let imgCloseSwipeReady = false;
+
+  function resetPreviewSwipePill() {
+    imgCloseSwipeActive = false;
+    imgCloseSwipeReady = false;
+    previewSwipePill.style.transition = 'transform 0.18s ease, opacity 0.18s ease';
+    previewSwipePill.style.transform = 'translate3d(-110%, -50%, 0)';
+    previewSwipePill.style.opacity = '0';
+    previewSwipePill.classList.remove('ready');
+  }
+
   previewStage.addEventListener('touchstart', (e) => {
     if (e.touches.length !== 1) return;
-    touchStartX = e.touches[0].clientX;
-    touchStartY = e.touches[0].clientY;
+    const t = e.touches[0];
+    touchStartX = t.clientX;
+    touchStartY = t.clientY;
+    const isImageView = !!(activePreviewItem && activePreviewItem.kind === 'image');
+    const isScrollImg = previewStage.classList.contains('img-scroll-mode');
+    const isZoomedImg = !!previewStage.querySelector('img.zoomed');
+    if (isImageView && !isZoomedImg && (isScrollImg || touchStartX <= 96)) {
+      imgCloseSwipeActive = true;
+      imgCloseSwipeReady = false;
+      previewSwipePill.style.transition = 'none';
+    } else {
+      imgCloseSwipeActive = false;
+      imgCloseSwipeReady = false;
+    }
   }, { passive: true });
+
+  previewStage.addEventListener('touchmove', (e) => {
+    if (!imgCloseSwipeActive || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - touchStartX;
+    const dy = t.clientY - touchStartY;
+    if (dx < 14) return;
+    if (Math.abs(dy) > dx * 0.68) {
+      resetPreviewSwipePill();
+      return;
+    }
+    const progress = Math.min(1, dx / 78);
+    const shift = -100 + progress * 100;
+    previewSwipePill.style.transform = `translate3d(${shift.toFixed(1)}%, -50%, 0)`;
+    previewSwipePill.style.opacity = String(Math.min(1, progress * 1.15));
+    imgCloseSwipeReady = dx >= 72;
+    previewSwipePill.classList.toggle('ready', imgCloseSwipeReady);
+    previewSwipePill.textContent = imgCloseSwipeReady ? '‹ 松手关闭图片' : '‹ 关闭图片';
+  }, { passive: true });
+
   previewStage.addEventListener('touchend', (e) => {
+    if (imgCloseSwipeActive) {
+      const shouldClose = imgCloseSwipeReady;
+      resetPreviewSwipePill();
+      if (shouldClose) {
+        dlgPreview.close('close');
+        return;
+      }
+    }
     if (mediaGallery.length <= 1 || !e.changedTouches.length) return;
     if (previewStage.classList.contains('img-scroll-mode') || previewStage.querySelector('img.zoomed') || previewStage.querySelector('video')) return;
     const dx = e.changedTouches[0].clientX - touchStartX;
@@ -4462,8 +4530,13 @@ dialog::backdrop {
     }
   }, { passive: true });
 
+  previewStage.addEventListener('touchcancel', () => {
+    if (imgCloseSwipeActive) resetPreviewSwipePill();
+  }, { passive: true });
+
   dlgPreview.addEventListener('close', () => {
     dlgPreview.returnValue = '';
+    resetPreviewSwipePill();
     previewReqSeq++;
     stopActiveMedia(true);
     clearPreviewStage();
@@ -4477,6 +4550,11 @@ dialog::backdrop {
     activeVideoMeta = null;
     mediaGallery = [];
     mediaGalleryIdx = -1;
+    if (previewPushedHistory) {
+      previewPushedHistory = false;
+      ignoreNextPopstate = true;
+      try { history.back(); } catch { ignoreNextPopstate = false; }
+    }
     if (visibleThumbs.size > 0) scheduleThumbPump();
   });
 
