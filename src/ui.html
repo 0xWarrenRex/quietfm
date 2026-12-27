@@ -2065,7 +2065,8 @@ dialog::backdrop {
     if (r.height > 80 && clientY > r.top + r.height * 0.78) return;
     holdStartX = clientX;
     holdStartY = clientY;
-    holdDir = clientX >= r.left + r.width / 2 ? 1 : -1;
+    const onRightHalf = clientX >= r.left + r.width / 2;
+    holdDir = prefs.hand === 'left' ? (onRightHalf ? -1 : 1) : (onRightHalf ? 1 : -1);
     holdTimer = setTimeout(() => {
       const v = previewStage.querySelector('video');
       if (!v || !dlgPreview.open) return;
