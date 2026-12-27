@@ -738,6 +738,38 @@ dialog {
 
 dialog#dlg-preview {
   max-inline-size: min(1040px, calc(100vw - 20px));
+  transform: translateY(var(--preview-y, 0px));
+  overflow: visible;
+}
+
+dialog#dlg-preview.dragging {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.preview-drag-handle {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding: 8px 0 4px;
+  cursor: grab;
+  touch-action: none;
+}
+
+dialog#dlg-preview.dragging .preview-drag-handle,
+dialog#dlg-preview.dragging .preview-head {
+  cursor: grabbing;
+}
+
+.drag-pill {
+  inline-size: 42px;
+  block-size: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 48%, transparent);
+}
+
+dialog#dlg-preview .dlg-body {
+  padding-top: 2px;
 }
 
 dialog:modal {
@@ -795,6 +827,8 @@ dialog::backdrop {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  cursor: grab;
+  touch-action: none;
 }
 
 .preview-title-wrap {
@@ -853,10 +887,36 @@ dialog::backdrop {
 
 .preview-stage video {
   max-inline-size: 100%;
-  max-block-size: 72dvh;
+  max-block-size: 62dvh;
   inline-size: 100%;
   background: #000;
   border-radius: 8px;
+  -webkit-touch-callout: none;
+  user-select: none;
+  touch-action: manipulation;
+}
+
+.boost-indicator {
+  position: absolute;
+  inset-block-start: 12px;
+  inset-inline-start: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  pointer-events: none;
+  background: rgb(0 0 0 / 0.72);
+  color: #fff;
+  border: 1px solid rgb(255 255 255 / 0.22);
+  border-radius: 999px;
+  padding: 5px 14px;
+  font-size: 0.86rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  backdrop-filter: blur(6px);
+}
+
+.boost-indicator[hidden] {
+  display: none;
 }
 
 .preview-stage img {
@@ -915,8 +975,82 @@ dialog::backdrop {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 10px;
+  min-block-size: 40px;
+}
+
+.preview-foot:empty,
+.preview-foot[hidden] {
+  display: none;
+}
+
+.preview-nav,
+.video-skip-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.preview-nav[hidden],
+.video-skip-group[hidden] {
+  display: none;
+}
+
+/* Right-hand mode: Prev/Next on LEFT, Skip-15s on RIGHT */
+:root[data-hand="right"] .preview-nav {
+  order: 1;
+  margin-inline-end: auto;
+}
+:root[data-hand="right"] .video-skip-group {
+  order: 2;
+  margin-inline-start: auto;
+}
+
+/* Left-hand mode: Skip-15s on LEFT, Prev/Next on RIGHT */
+:root[data-hand="left"] .video-skip-group {
+  order: 1;
+  margin-inline-end: auto;
+}
+:root[data-hand="left"] .preview-nav {
+  order: 2;
+  margin-inline-start: auto;
+}
+
+.btn-ico {
+  font: inherit;
+  color: var(--text);
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  min-inline-size: 40px;
+  block-size: 38px;
+  padding: 0 10px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  touch-action: manipulation;
+  font-size: 0.8rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.btn-ico:hover:not(:disabled) {
+  border-color: var(--brand);
+  color: var(--brand);
+}
+
+.btn-ico svg {
+  inline-size: 18px;
+  block-size: 18px;
+  flex-shrink: 0;
+}
+
+.hand-btn {
+  font-size: 0.8rem;
+  padding: 4px 9px;
+  min-block-size: 32px;
 }
 
 .video-controls-bar {
@@ -1282,6 +1416,31 @@ dialog::backdrop {
   .mount-lock .mount-lock-text {
     display: none;
   }
+
+  /* Left-hand mode on mobile: move ⋯ action button to left edge */
+  :root[data-hand="left"] tbody tr {
+    grid-template-columns: auto auto minmax(0, 1fr);
+  }
+  :root[data-hand="left"] tbody td.col-ops {
+    grid-column: 1;
+    grid-row: 1 / 3;
+    padding: 6px 2px 6px 4px;
+  }
+  :root[data-hand="left"] tbody th {
+    grid-column: 2 / 4;
+    grid-row: 1;
+    padding: 10px 10px 2px 6px;
+  }
+  :root[data-hand="left"] tbody td.col-size {
+    grid-column: 2;
+    grid-row: 2;
+    padding: 2px 6px 10px 30px;
+  }
+  :root[data-hand="left"] tbody td.col-mtime {
+    grid-column: 3;
+    grid-row: 2;
+    padding: 2px 10px 10px 0;
+  }
 }
 </style>
 </head>
@@ -1314,6 +1473,7 @@ dialog::backdrop {
         <label class="scope-toggle">
           <input id="scope-local" type="checkbox"> 仅当前目录
         </label>
+        <button id="btn-hand-top" type="button" class="btn hand-btn" title="切换左右手操作习惯（本设备长期记忆）" aria-label="切换左右手模式">✋ 右手</button>
         <button id="btn-sync-fast" type="button" class="btn" title="仅检查目录变动时间与 Hash，未变动目录跳过不查盘">增量刷新</button>
         <button id="btn-sync-deep" type="button" class="btn m-hide" title="校验各层文件大小 Hash，仅在 Hash 变动时更新清单">深度校验</button>
         <button id="btn-mkdir" type="button" class="btn primary">+ 新建</button>
@@ -1426,37 +1586,49 @@ dialog::backdrop {
 </dialog>
 
 <dialog id="dlg-preview" closedby="any" aria-labelledby="dlg-preview-title">
+  <div id="preview-drag-handle" class="preview-drag-handle" title="按住上下拖动窗口位置（双击居中）" aria-label="拖动调整播放窗口上下位置">
+    <span class="drag-pill" aria-hidden="true"></span>
+  </div>
   <div class="dlg-body">
-    <div class="preview-head">
+    <div id="preview-head" class="preview-head">
       <div class="preview-title-wrap">
         <h1 id="dlg-preview-title">文件预览</h1>
         <div id="dlg-preview-sub" class="preview-sub"></div>
       </div>
-      <button type="button" id="btn-preview-x" class="btn-close-x" aria-label="关闭预览">×</button>
+      <button type="button" id="btn-preview-x" class="btn-close-x" aria-label="关闭预览" title="关闭">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
     </div>
-    <div id="preview-stage" class="preview-stage"></div>
+    <div id="preview-stage" class="preview-stage">
+      <div id="boost-indicator" class="boost-indicator" hidden>⚡ 1.5× »</div>
+    </div>
     <div id="video-controls-bar" class="video-controls-bar" hidden>
       <div class="video-ctrl-row">
         <div class="video-q-group">
-          <label for="video-decode-mode">解码</label>
-          <select id="video-decode-mode" aria-label="选择解码规则">
-            <option value="direct">直接串流（客户端解码）</option>
-            <option value="hw">路由硬解转码</option>
+          <select id="video-decode-mode" aria-label="选择解码规则" title="解码规则">
+            <option value="direct">直接串流</option>
+            <option value="hw">路由硬解</option>
           </select>
           <span id="video-quality-wrap" class="video-q-group" hidden>
-            <label for="video-quality">画质</label>
-            <select id="video-quality" aria-label="选择转码分辨率">
-              <option value="1080p">1080p 压缩</option>
-              <option value="720p">720p 流畅</option>
-              <option value="480p">480p 省流</option>
-              <option value="remux">原画转封装</option>
+            <select id="video-quality" aria-label="选择转码分辨率" title="转码分辨率">
+              <option value="1080p">1080p</option>
+              <option value="720p">720p</option>
+              <option value="480p">480p</option>
+              <option value="remux">原画封装</option>
             </select>
           </span>
-          <span id="video-engine-tag" class="hash-tag"></span>
+          <span id="video-engine-tag" class="hash-tag m-hide"></span>
         </div>
-        <div id="video-skip-btns" class="preview-nav" hidden>
-          <button type="button" id="btn-seek-back" class="btn xs">-15s</button>
-          <button type="button" id="btn-seek-fwd" class="btn xs">+30s</button>
+        <div class="video-q-group">
+          <span aria-hidden="true" title="按住视频画面时的加速倍速">⚡</span>
+          <select id="video-boost-rate" aria-label="长按画面加速倍速" title="按住视频画面时的加速倍速（非正常播放速度）">
+            <option value="1.25">1.25×</option>
+            <option value="1.5" selected>1.5×</option>
+            <option value="2">2.0×</option>
+            <option value="2.5">2.5×</option>
+            <option value="3">3.0×</option>
+          </select>
+          <button type="button" id="btn-hand-preview" class="btn hand-btn" title="切换左右手布局（本设备长期记忆）" aria-label="切换左右手模式">✋ 右手</button>
         </div>
       </div>
       <div id="video-seek-row" class="video-seek-row" hidden>
@@ -1465,16 +1637,26 @@ dialog::backdrop {
         <span id="video-time-dur" class="video-time-label">00:00</span>
       </div>
     </div>
-    <div class="preview-foot">
+    <div id="preview-foot" class="preview-foot" hidden>
       <div id="preview-nav" class="preview-nav" hidden>
-        <button type="button" id="btn-prev-media" class="btn">‹ 上一个</button>
+        <button type="button" id="btn-prev-media" class="btn-ico" aria-label="上一个" title="上一个">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 20L9 12l10-8v16z"/><path d="M5 19V5"/></svg>
+        </button>
         <span id="preview-counter" class="preview-counter"></span>
-        <button type="button" id="btn-next-media" class="btn">下一个 ›</button>
+        <button type="button" id="btn-next-media" class="btn-ico" aria-label="下一个" title="下一个">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4l10 8-10 8V4z"/><path d="M19 5v14"/></svg>
+        </button>
       </div>
-      <form method="dialog" class="dlg-actions" style="margin-top:0; margin-inline-start:auto;">
-        <a id="preview-download" class="btn" download>下载原文件</a>
-        <button type="submit" value="close" class="btn primary" autofocus>关闭</button>
-      </form>
+      <div id="video-skip-btns" class="video-skip-group" hidden>
+        <button type="button" id="btn-seek-back" class="btn-ico" aria-label="快退 15 秒" title="快退 15 秒">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+          <span>15</span>
+        </button>
+        <button type="button" id="btn-seek-fwd" class="btn-ico" aria-label="快进 15 秒" title="快进 15 秒">
+          <span>15</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
+        </button>
+      </div>
     </div>
   </div>
 </dialog>
@@ -1507,18 +1689,205 @@ dialog::backdrop {
   const dlgMkdir = $('dlg-mkdir');
   const dlgPreview = $('dlg-preview');
   const previewStage = $('preview-stage');
+  const previewFoot = $('preview-foot');
   const previewNav = $('preview-nav');
   const previewCounter = $('preview-counter');
+  const previewDragHandle = $('preview-drag-handle');
+  const previewHead = $('preview-head');
+  const boostIndicator = $('boost-indicator');
   const videoCtrlBar = $('video-controls-bar');
   const videoDecodeSel = $('video-decode-mode');
   const videoQualityWrap = $('video-quality-wrap');
   const videoQualitySel = $('video-quality');
+  const videoBoostSel = $('video-boost-rate');
   const videoEngineTag = $('video-engine-tag');
   const videoSeekRow = $('video-seek-row');
   const videoSkipBtns = $('video-skip-btns');
   const videoSeekSlider = $('video-seek-slider');
   const videoTimeCur = $('video-time-cur');
   const videoTimeDur = $('video-time-dur');
+  const btnHandTop = $('btn-hand-top');
+  const btnHandPreview = $('btn-hand-preview');
+
+  const PREFS_KEY = 'quietfm_prefs_v1';
+  const SKIP_STEP_SEC = 15;
+  const prefs = (() => {
+    const def = { hand: 'right', boostRate: 1.5, previewY: 0 };
+    try {
+      const raw = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
+      if (raw && (raw.hand === 'left' || raw.hand === 'right')) def.hand = raw.hand;
+      const br = Number(raw && raw.boostRate);
+      if (Number.isFinite(br) && br >= 1.1 && br <= 4) def.boostRate = br;
+      const py = Number(raw && raw.previewY);
+      if (Number.isFinite(py)) def.previewY = py;
+    } catch {}
+    return def;
+  })();
+
+  function savePrefs() {
+    try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch {}
+  }
+
+  function applyHandedness() {
+    document.documentElement.dataset.hand = prefs.hand;
+    const label = prefs.hand === 'left' ? '🤚 左手' : '✋ 右手';
+    btnHandTop.textContent = label;
+    btnHandPreview.textContent = label;
+    btnHandTop.setAttribute('aria-pressed', String(prefs.hand === 'left'));
+    btnHandPreview.setAttribute('aria-pressed', String(prefs.hand === 'left'));
+  }
+
+  function toggleHandedness() {
+    prefs.hand = prefs.hand === 'left' ? 'right' : 'left';
+    savePrefs();
+    applyHandedness();
+    showToast(prefs.hand === 'left' ? '已切换左手模式（已记忆本设备）' : '已切换右手模式（已记忆本设备）');
+  }
+
+  function applyPreviewOffsetY(y) {
+    const maxShift = Math.max(40, Math.floor((window.innerHeight - (dlgPreview.offsetHeight || 360)) / 2) + 80);
+    const clamped = Math.max(-maxShift, Math.min(maxShift, Math.round(y)));
+    prefs.previewY = clamped;
+    dlgPreview.style.setProperty('--preview-y', `${clamped}px`);
+  }
+
+  btnHandTop.addEventListener('click', toggleHandedness);
+  btnHandPreview.addEventListener('click', toggleHandedness);
+  videoBoostSel.value = String(prefs.boostRate);
+  videoBoostSel.addEventListener('change', () => {
+    const v = Number(videoBoostSel.value);
+    if (Number.isFinite(v) && v >= 1.1 && v <= 4) {
+      prefs.boostRate = v;
+      savePrefs();
+      showToast(`长按画面加速倍速已设为 ${v}×（已记忆）`);
+    }
+  });
+  applyHandedness();
+
+  // Draggable vertical repositioning of preview dialog
+  let dragActive = false;
+  let dragStartY = 0;
+  let dragOriginY = 0;
+  let dragJustEndedAt = 0;
+
+  function beginPreviewDrag(e) {
+    if (e.button !== undefined && e.button !== 0) return;
+    if (e.target.closest('button, select, input, a')) return;
+    dragActive = true;
+    dragStartY = e.clientY;
+    dragOriginY = prefs.previewY || 0;
+    dlgPreview.classList.add('dragging');
+    try { e.currentTarget.setPointerCapture(e.pointerId); } catch {}
+  }
+
+  function movePreviewDrag(e) {
+    if (!dragActive) return;
+    applyPreviewOffsetY(dragOriginY + (e.clientY - dragStartY));
+  }
+
+  function endPreviewDrag() {
+    if (!dragActive) return;
+    dragActive = false;
+    dragJustEndedAt = Date.now();
+    dlgPreview.classList.remove('dragging');
+    savePrefs();
+  }
+
+  for (const grip of [previewDragHandle, previewHead]) {
+    grip.addEventListener('pointerdown', beginPreviewDrag);
+    grip.addEventListener('pointermove', movePreviewDrag);
+    grip.addEventListener('pointerup', endPreviewDrag);
+    grip.addEventListener('pointercancel', endPreviewDrag);
+  }
+  previewDragHandle.addEventListener('dblclick', () => {
+    applyPreviewOffsetY(0);
+    savePrefs();
+  });
+
+  // Press-and-hold on video surface to temporarily boost forward (restores normal rate on release)
+  let holdTimer = null;
+  let holdBoosting = false;
+  let holdSavedRate = 1;
+  let holdStartX = 0;
+  let holdStartY = 0;
+  let suppressVideoClickUntil = 0;
+
+  function stopHoldBoost() {
+    clearTimeout(holdTimer);
+    holdTimer = null;
+    if (holdBoosting) {
+      const v = previewStage.querySelector('video');
+      if (v) {
+        try { v.playbackRate = holdSavedRate || 1; } catch {}
+      }
+      holdBoosting = false;
+      suppressVideoClickUntil = Date.now() + 280;
+    }
+    boostIndicator.hidden = true;
+  }
+
+  function armHoldBoost(videoEl, clientX, clientY) {
+    stopHoldBoost();
+    const r = videoEl.getBoundingClientRect();
+    // Leave bottom 22% untouched for native video controls/scrubber
+    if (r.height > 80 && clientY > r.top + r.height * 0.78) return;
+    holdStartX = clientX;
+    holdStartY = clientY;
+    holdTimer = setTimeout(() => {
+      const v = previewStage.querySelector('video');
+      if (!v || !dlgPreview.open) return;
+      holdSavedRate = Number.isFinite(v.playbackRate) && v.playbackRate > 0 ? v.playbackRate : 1;
+      holdBoosting = true;
+      try {
+        v.playbackRate = prefs.boostRate;
+        if (v.paused) {
+          const p = v.play();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        }
+      } catch {}
+      boostIndicator.textContent = `⚡ ${prefs.boostRate}× »`;
+      boostIndicator.hidden = false;
+    }, 220);
+  }
+
+  previewStage.addEventListener('pointerdown', (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    const v = previewStage.querySelector('video');
+    if (!v || !v.contains(e.target)) return;
+    armHoldBoost(v, e.clientX, e.clientY);
+  });
+  previewStage.addEventListener('pointermove', (e) => {
+    if (!holdTimer && !holdBoosting) return;
+    if (!holdBoosting && Math.hypot(e.clientX - holdStartX, e.clientY - holdStartY) > 16) {
+      clearTimeout(holdTimer);
+      holdTimer = null;
+    }
+  });
+  previewStage.addEventListener('pointerup', stopHoldBoost);
+  previewStage.addEventListener('pointercancel', stopHoldBoost);
+  previewStage.addEventListener('pointerleave', stopHoldBoost);
+  previewStage.addEventListener('contextmenu', (e) => {
+    if (previewStage.querySelector('video')) e.preventDefault();
+  });
+  previewStage.addEventListener('click', (e) => {
+    if (Date.now() < suppressVideoClickUntil) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+  window.addEventListener('blur', stopHoldBoost);
+
+  function clearPreviewStage() {
+    stopHoldBoost();
+    for (const ch of [...previewStage.childNodes]) {
+      if (ch !== boostIndicator) ch.remove();
+    }
+    boostIndicator.hidden = true;
+  }
+
+  function updatePreviewFootVisibility() {
+    previewFoot.hidden = previewNav.hidden && videoSkipBtns.hidden;
+  }
 
   const clientSid = 't_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
   const canNativeHls = (() => {
@@ -1868,6 +2237,7 @@ dialog::backdrop {
 
   window.addEventListener('resize', () => {
     if (isMenuOpen()) closeActionMenu(false);
+    if (dlgPreview.open) applyPreviewOffsetY(prefs.previewY || 0);
   });
 
   /* ---------- Breadcrumbs & Rows ---------- */
@@ -2496,7 +2866,7 @@ dialog::backdrop {
 
   async function startVideoPlayback(item, meta, decodeMode, quality, startSec, reqId) {
     stopActiveMedia(true);
-    previewStage.textContent = '';
+    clearPreviewStage();
     previewStage.classList.add('media-dark');
 
     const resolvedMode =
@@ -2517,7 +2887,8 @@ dialog::backdrop {
     const dur = meta && meta.duration ? meta.duration : 0;
     const showCustomSeek = resolvedMode === 'hw' && dur > 0;
     videoSeekRow.hidden = !showCustomSeek;
-    videoSkipBtns.hidden = !showCustomSeek;
+    videoSkipBtns.hidden = false;
+    updatePreviewFootVisibility();
     if (showCustomSeek) {
       updateSeekUi(activeVideoOffset, dur);
     }
@@ -2530,7 +2901,7 @@ dialog::backdrop {
     } else if (canNativeHls) {
       const loading = document.createElement('div');
       loading.className = 'preview-loading';
-      loading.textContent = `正在启动路由硬解（${resolvedQ === 'remux' ? '原画转封装' : resolvedQ + ' 压缩'}）…`;
+      loading.textContent = `正在启动路由硬解（${resolvedQ === 'remux' ? '原画封装' : resolvedQ}）…`;
       previewStage.appendChild(loading);
       try {
         const res = await apiPost('/api/video/hls/start', {
@@ -2547,14 +2918,14 @@ dialog::backdrop {
         srcUrl = res.url;
       } catch (e) {
         if (reqId !== previewReqSeq) return;
-        previewStage.textContent = '';
+        clearPreviewStage();
         const fb = document.createElement('div');
         fb.className = 'preview-fallback';
-        fb.textContent = `路由转码启动失败（${e.message}），可切换「直接串流」或下载原文件。`;
+        fb.textContent = `路由转码启动失败（${e.message}），可切换「直接串流」。`;
         previewStage.appendChild(fb);
         return;
       }
-      previewStage.textContent = '';
+      clearPreviewStage();
     } else {
       srcUrl = `/api/video/stream?path=${encodeURIComponent(item.path)}&q=${encodeURIComponent(resolvedQ)}&t=${activeVideoOffset}&sid=${encodeURIComponent(clientSid)}&_=${Date.now()}`;
     }
@@ -2584,12 +2955,12 @@ dialog::backdrop {
 
     v.addEventListener('error', () => {
       if (reqId !== previewReqSeq) return;
-      previewStage.textContent = '';
+      clearPreviewStage();
       const fb = document.createElement('div');
       fb.className = 'preview-fallback';
       const txt = document.createElement('div');
       txt.textContent = resolvedMode === 'direct'
-        ? `浏览器无法直接解码原片（.${ext}），可切换为「路由硬解」播放或下载原文件。`
+        ? `浏览器无法直接解码原片（.${ext}），可切换为「路由硬解」播放。`
         : `该视频流播放中断，可尝试切换其他分辨率或切换「直接串流」。`;
       fb.appendChild(txt);
       if (resolvedMode === 'direct' && meta && (meta.transcode || meta.can_remux)) {
@@ -2616,7 +2987,7 @@ dialog::backdrop {
     activePreviewItem = item;
     activeVideoMeta = null;
     stopActiveMedia(true);
-    previewStage.textContent = '';
+    clearPreviewStage();
     previewStage.classList.remove('media-dark');
     videoCtrlBar.hidden = true;
     videoSeekRow.hidden = true;
@@ -2626,20 +2997,16 @@ dialog::backdrop {
     $('dlg-preview-sub').textContent = `${fmtBytes(item.size || 0)} · ${fmtTime(item.mtime_ms)}`;
 
     const rawUrl = `/api/raw?path=${encodeURIComponent(item.path)}`;
-    const dlUrl = `${rawUrl}&download=1`;
-    const dlLink = $('preview-download');
-    dlLink.href = dlUrl;
-    dlLink.setAttribute('download', item.name);
-
     const kind = item.kind || 'other';
     const ext = getExt(item.name);
 
     if (mediaGallery.length > 1 && mediaGalleryIdx >= 0) {
       previewNav.hidden = false;
-      previewCounter.textContent = `${mediaGalleryIdx + 1} / ${mediaGallery.length}`;
+      previewCounter.textContent = `${mediaGalleryIdx + 1}/${mediaGallery.length}`;
     } else {
       previewNav.hidden = true;
     }
+    updatePreviewFootVisibility();
 
     if (kind === 'video' && ext !== 'iso') {
       previewStage.classList.add('media-dark');
@@ -2676,10 +3043,10 @@ dialog::backdrop {
       img.title = '点击切换缩放';
       img.addEventListener('click', () => img.classList.toggle('zoomed'));
       img.addEventListener('error', () => {
-        previewStage.textContent = '';
+        clearPreviewStage();
         const fb = document.createElement('div');
         fb.className = 'preview-fallback';
-        fb.textContent = `当前浏览器无法直接显示该图片格式（.${ext}），请点击「下载原文件」。`;
+        fb.textContent = `当前浏览器无法直接显示该图片格式（.${ext}）。`;
         previewStage.appendChild(fb);
       });
       previewStage.appendChild(img);
@@ -2707,7 +3074,7 @@ dialog::backdrop {
     } else {
       const msg = document.createElement('div');
       msg.className = 'preview-fallback';
-      msg.textContent = `此格式（${ext || '未知'}，${fmtBytes(item.size || 0)}）暂不支持浏览器内嵌预览，请点击下方「下载原文件」。`;
+      msg.textContent = `此格式（${ext || '未知'}，${fmtBytes(item.size || 0)}）暂不支持浏览器内嵌预览，可在列表操作菜单中下载。`;
       previewStage.appendChild(msg);
     }
   }
@@ -2742,14 +3109,30 @@ dialog::backdrop {
   });
 
   function jumpVideoBy(delta) {
-    if (!activePreviewItem || !activeVideoMeta || activeDecodeMode === 'direct') return;
+    const v = previewStage.querySelector('video');
+    if (!v || !activePreviewItem) return;
+    if (activeDecodeMode === 'direct') {
+      const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : (activeVideoMeta && activeVideoMeta.duration) || 0;
+      const target = Math.max(0, dur > 0 ? Math.min(dur - 0.5, (v.currentTime || 0) + delta) : (v.currentTime || 0) + delta);
+      try { v.currentTime = target; } catch {}
+      return;
+    }
+    // In hw mode, seek locally if target is already inside seekable range; else restart transcode at timestamp
+    const localTarget = (v.currentTime || 0) + delta;
+    if (v.seekable && v.seekable.length > 0 && localTarget >= v.seekable.start(0) && localTarget <= v.seekable.end(v.seekable.length - 1)) {
+      try {
+        v.currentTime = localTarget;
+        return;
+      } catch {}
+    }
+    if (!activeVideoMeta) return;
     const dur = activeVideoMeta.duration || 0;
-    const nextT = Math.max(0, Math.min(dur > 2 ? dur - 2 : 0, currentGlobalVideoTime() + delta));
+    const nextT = Math.max(0, dur > 2 ? Math.min(dur - 2, currentGlobalVideoTime() + delta) : currentGlobalVideoTime() + delta);
     const reqId = ++previewReqSeq;
     startVideoPlayback(activePreviewItem, activeVideoMeta, 'hw', activeVideoQuality, nextT, reqId);
   }
-  $('btn-seek-back').addEventListener('click', () => jumpVideoBy(-15));
-  $('btn-seek-fwd').addEventListener('click', () => jumpVideoBy(30));
+  $('btn-seek-back').addEventListener('click', () => jumpVideoBy(-SKIP_STEP_SEC));
+  $('btn-seek-fwd').addEventListener('click', () => jumpVideoBy(SKIP_STEP_SEC));
 
   window.addEventListener('pagehide', () => {
     if (activeHlsId || dlgPreview.open) stopRemoteTranscode(true);
@@ -2764,7 +3147,10 @@ dialog::backdrop {
       mediaGallery = [];
       mediaGalleryIdx = -1;
     }
-    if (!dlgPreview.open) dlgPreview.showModal();
+    if (!dlgPreview.open) {
+      dlgPreview.showModal();
+      applyPreviewOffsetY(prefs.previewY || 0);
+    }
     renderPreviewItem(item);
   }
 
@@ -2806,8 +3192,11 @@ dialog::backdrop {
     dlgPreview.returnValue = '';
     previewReqSeq++;
     stopActiveMedia(true);
-    previewStage.textContent = '';
+    clearPreviewStage();
     videoCtrlBar.hidden = true;
+    videoSkipBtns.hidden = true;
+    previewNav.hidden = true;
+    previewFoot.hidden = true;
     activePreviewItem = null;
     activeVideoMeta = null;
     mediaGallery = [];
@@ -2822,8 +3211,11 @@ dialog::backdrop {
     };
     for (const d of document.querySelectorAll('dialog[closedby="any"]')) {
       let downOut = false;
-      d.addEventListener('pointerdown', (e) => { downOut = outside(e, d); });
-      d.addEventListener('pointerup', (e) => { if (downOut && outside(e, d)) d.close('cancel'); });
+      d.addEventListener('pointerdown', (e) => { downOut = !dragActive && outside(e, d); });
+      d.addEventListener('pointerup', (e) => {
+        if (Date.now() - dragJustEndedAt < 250) return;
+        if (downOut && outside(e, d)) d.close('cancel');
+      });
     }
   }
 
