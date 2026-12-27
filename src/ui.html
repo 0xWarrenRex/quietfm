@@ -967,6 +967,65 @@ dialog::backdrop {
   padding: 0;
 }
 
+.preview-stage.img-scroll-mode {
+  display: block;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 8px 6px;
+  max-block-size: 74dvh;
+}
+
+.img-scroll-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-items: center;
+  inline-size: 100%;
+}
+
+.img-page {
+  position: relative;
+  inline-size: 100%;
+  min-block-size: 180px;
+  background: #10141d;
+  border-radius: 6px;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.img-page.loaded {
+  min-block-size: 0;
+  background: transparent;
+}
+
+.preview-stage.img-scroll-mode .img-page img {
+  inline-size: 100%;
+  max-inline-size: 100%;
+  max-block-size: none;
+  height: auto;
+  display: block;
+  border-radius: 6px;
+  cursor: default;
+}
+
+.img-page-cap {
+  position: absolute;
+  inset-block-start: 6px;
+  inset-inline-end: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgb(0 0 0 / 0.56);
+  color: #e2e8f0;
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  z-index: 2;
+}
+
 .preview-stage video {
   max-inline-size: 100%;
   max-block-size: 62dvh;
@@ -1078,18 +1137,20 @@ dialog::backdrop {
   display: none;
 }
 
-/* Right-hand mode: Prev/Next on LEFT, Skip-15s on RIGHT */
+/* Right-hand mode: Prev/Next on LEFT, Skip-15s / Image-mode on RIGHT */
 :root[data-hand="right"] .preview-nav {
   order: 1;
   margin-inline-end: auto;
 }
-:root[data-hand="right"] .video-skip-group {
+:root[data-hand="right"] .video-skip-group,
+:root[data-hand="right"] #btn-img-mode {
   order: 2;
   margin-inline-start: auto;
 }
 
-/* Left-hand mode: Skip-15s on LEFT, Prev/Next on RIGHT */
-:root[data-hand="left"] .video-skip-group {
+/* Left-hand mode: Skip-15s / Image-mode on LEFT, Prev/Next on RIGHT */
+:root[data-hand="left"] .video-skip-group,
+:root[data-hand="left"] #btn-img-mode {
   order: 1;
   margin-inline-end: auto;
 }
@@ -1429,6 +1490,10 @@ dialog::backdrop {
 
   .preview-stage {
     max-block-size: 70dvh;
+  }
+
+  .preview-stage.img-scroll-mode {
+    max-block-size: 76dvh;
   }
 
   .preview-stage video,
@@ -1822,6 +1887,7 @@ dialog::backdrop {
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
         </button>
       </div>
+      <button type="button" id="btn-img-mode" class="btn hand-btn" hidden title="切换竖向连看 / 单张查看（本设备记忆）">📜 连看</button>
       <a id="btn-pdf-open" class="btn primary" target="_blank" rel="noopener" hidden style="margin-inline-start:auto;">↗ 新标签页全屏打开</a>
     </div>
   </div>
@@ -1877,6 +1943,7 @@ dialog::backdrop {
   const seekPreviewTime = $('seek-preview-time');
   const videoTimeCur = $('video-time-cur');
   const videoTimeDur = $('video-time-dur');
+  const btnImgMode = $('btn-img-mode');
   const btnPdfOpen = $('btn-pdf-open');
   const btnHandTop = $('btn-hand-top');
   const btnHandPreview = $('btn-hand-preview');
@@ -1885,7 +1952,7 @@ dialog::backdrop {
 
   const PREFS_KEY = 'quietfm_prefs_v1';
   const prefs = (() => {
-    const def = { hand: 'right', skipStep: 15, previewY: 0 };
+    const def = { hand: 'right', skipStep: 15, previewY: 0, imgMode: 'scroll' };
     try {
       const raw = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
       if (raw && (raw.hand === 'left' || raw.hand === 'right')) def.hand = raw.hand;
@@ -1893,9 +1960,18 @@ dialog::backdrop {
       if (Number.isFinite(ss) && ss >= 5 && ss <= 120) def.skipStep = ss;
       const py = Number(raw && raw.previewY);
       if (Number.isFinite(py)) def.previewY = py;
+      if (raw && (raw.imgMode === 'scroll' || raw.imgMode === 'single')) def.imgMode = raw.imgMode;
     } catch {}
     return def;
   })();
+
+  function applyImgModeBtn() {
+    btnImgMode.textContent = prefs.imgMode === 'scroll' ? '📜 连看' : '🖼️ 单张';
+    btnImgMode.title = prefs.imgMode === 'scroll'
+      ? '当前：类 PDF 竖向连看（点击切换单张模式）'
+      : '当前：单张查看（点击切换类 PDF 竖向连看）';
+  }
+  applyImgModeBtn();
 
   function savePrefs() {
     try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch {}
@@ -2568,9 +2644,21 @@ dialog::backdrop {
   }, true);
   window.addEventListener('blur', stopHoldJump);
 
+  let imgScrollLoader = null;
+  let imgScrollTracker = null;
+  let imgScrollPages = [];
+
+  function disconnectImgScrollObservers() {
+    if (imgScrollLoader) { imgScrollLoader.disconnect(); imgScrollLoader = null; }
+    if (imgScrollTracker) { imgScrollTracker.disconnect(); imgScrollTracker = null; }
+    imgScrollPages = [];
+    previewStage.classList.remove('img-scroll-mode');
+  }
+
   function clearPreviewStage() {
     stopHoldJump();
     hideSeekPreview();
+    disconnectImgScrollObservers();
     for (const ch of [...previewStage.childNodes]) {
       if (ch !== boostIndicator) ch.remove();
     }
@@ -2578,7 +2666,7 @@ dialog::backdrop {
   }
 
   function updatePreviewFootVisibility() {
-    previewFoot.hidden = previewNav.hidden && videoSkipBtns.hidden && btnPdfOpen.hidden;
+    previewFoot.hidden = previewNav.hidden && videoSkipBtns.hidden && btnImgMode.hidden && btnPdfOpen.hidden;
   }
 
   const clientSid = 't_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
@@ -3869,6 +3957,7 @@ dialog::backdrop {
     videoCtrlBar.hidden = true;
     videoSeekRow.hidden = true;
     videoSkipBtns.hidden = true;
+    btnImgMode.hidden = true;
     btnPdfOpen.hidden = true;
 
     $('dlg-preview-title').textContent = item.name;
@@ -3958,20 +4047,30 @@ dialog::backdrop {
       await startVideoPlayback(item, meta, defaultMode, '1080p', 0, reqId);
     } else if (kind === 'image') {
       previewStage.classList.add('media-dark');
-      const img = document.createElement('img');
-      img.src = rawUrl;
-      img.alt = item.name;
-      img.decoding = 'async';
-      img.title = '点击切换缩放';
-      img.addEventListener('click', () => img.classList.toggle('zoomed'));
-      img.addEventListener('error', () => {
-        clearPreviewStage();
-        const fb = document.createElement('div');
-        fb.className = 'preview-fallback';
-        fb.textContent = `当前浏览器无法直接显示该图片格式（.${ext}）。`;
-        previewStage.appendChild(fb);
-      });
-      previewStage.appendChild(img);
+      const useScrollMode = prefs.imgMode === 'scroll' && mediaGallery.length > 1;
+      if (mediaGallery.length > 1) {
+        applyImgModeBtn();
+        btnImgMode.hidden = false;
+        updatePreviewFootVisibility();
+      }
+      if (useScrollMode) {
+        renderImageScrollReader(mediaGallery, Math.max(0, mediaGalleryIdx));
+      } else {
+        const img = document.createElement('img');
+        img.src = rawUrl;
+        img.alt = item.name;
+        img.decoding = 'async';
+        img.title = '点击切换缩放';
+        img.addEventListener('click', () => img.classList.toggle('zoomed'));
+        img.addEventListener('error', () => {
+          clearPreviewStage();
+          const fb = document.createElement('div');
+          fb.className = 'preview-fallback';
+          fb.textContent = `当前浏览器无法直接显示该图片格式（.${ext}）。`;
+          previewStage.appendChild(fb);
+        });
+        previewStage.appendChild(img);
+      }
     } else if (kind === 'audio') {
       const a = document.createElement('audio');
       a.controls = true;
@@ -4143,9 +4242,127 @@ dialog::backdrop {
     renderPreviewItem(item);
   }
 
+  function renderImageScrollReader(images, startIdx) {
+    previewStage.classList.add('img-scroll-mode');
+    const list = document.createElement('div');
+    list.className = 'img-scroll-list';
+    imgScrollPages = [];
+
+    const loadPageImg = (pageEl) => {
+      const im = pageEl.querySelector('img');
+      if (!im || !im.dataset.src || im.src) return;
+      im.src = im.dataset.src;
+    };
+
+    const setActivePageHeader = (idx) => {
+      if (idx < 0 || idx >= images.length) return;
+      mediaGalleryIdx = idx;
+      activePreviewItem = images[idx];
+      $('dlg-preview-title').textContent = images[idx].name;
+      $('dlg-preview-sub').textContent = `${fmtBytes(images[idx].size || 0)} · ${fmtTime(images[idx].mtime_ms)}`;
+      previewCounter.textContent = `${idx + 1}/${images.length}`;
+    };
+
+    images.forEach((imItem, idx) => {
+      const page = document.createElement('div');
+      page.className = 'img-page';
+      page.dataset.idx = String(idx);
+
+      const cap = document.createElement('span');
+      cap.className = 'img-page-cap';
+      cap.textContent = `${idx + 1}/${images.length}`;
+
+      const im = document.createElement('img');
+      im.alt = imItem.name;
+      im.decoding = 'async';
+      im.dataset.src = `/api/raw?path=${encodeURIComponent(imItem.path)}`;
+      im.addEventListener('load', () => page.classList.add('loaded'));
+      im.addEventListener('error', () => {
+        page.classList.add('loaded');
+        im.remove();
+        const err = document.createElement('div');
+        err.className = 'preview-fallback';
+        err.textContent = `无法加载：${imItem.name}`;
+        page.appendChild(err);
+      });
+
+      page.append(cap, im);
+      list.appendChild(page);
+      imgScrollPages.push(page);
+    });
+
+    previewStage.appendChild(list);
+    setActivePageHeader(startIdx);
+
+    // Preload clicked page + immediate neighbors first so opening is instant
+    for (let j = Math.max(0, startIdx - 1); j <= Math.min(images.length - 1, startIdx + 2); j++) {
+      loadPageImg(imgScrollPages[j]);
+    }
+
+    // Jump directly to clicked image
+    requestAnimationFrame(() => {
+      const target = imgScrollPages[startIdx];
+      if (target) {
+        previewStage.scrollTop = Math.max(0, target.offsetTop - 6);
+      }
+      if (typeof IntersectionObserver !== 'undefined') {
+        imgScrollLoader = new IntersectionObserver((entries) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            loadPageImg(entry.target);
+            imgScrollLoader.unobserve(entry.target);
+          }
+        }, { root: previewStage, rootMargin: '900px 0px', threshold: 0.01 });
+
+        imgScrollTracker = new IntersectionObserver((entries) => {
+          let bestIdx = -1;
+          let bestRatio = 0;
+          for (const entry of entries) {
+            if (entry.isIntersecting && entry.intersectionRatio > bestRatio) {
+              bestRatio = entry.intersectionRatio;
+              bestIdx = Number(entry.target.dataset.idx);
+            }
+          }
+          if (bestIdx >= 0 && bestIdx !== mediaGalleryIdx) {
+            setActivePageHeader(bestIdx);
+          }
+        }, { root: previewStage, threshold: [0.2, 0.5, 0.8] });
+
+        for (const pg of imgScrollPages) {
+          imgScrollLoader.observe(pg);
+          imgScrollTracker.observe(pg);
+        }
+      } else {
+        for (const pg of imgScrollPages) loadPageImg(pg);
+      }
+    });
+  }
+
+  btnImgMode.addEventListener('click', () => {
+    prefs.imgMode = prefs.imgMode === 'scroll' ? 'single' : 'scroll';
+    savePrefs();
+    applyImgModeBtn();
+    const curItem = mediaGallery[mediaGalleryIdx] || activePreviewItem;
+    if (curItem) renderPreviewItem(curItem);
+  });
+
   function stepMedia(delta) {
     if (mediaGallery.length <= 1 || mediaGalleryIdx < 0) return;
-    mediaGalleryIdx = (mediaGalleryIdx + delta + mediaGallery.length) % mediaGallery.length;
+    const nextIdx = (mediaGalleryIdx + delta + mediaGallery.length) % mediaGallery.length;
+    if (previewStage.classList.contains('img-scroll-mode') && imgScrollPages[nextIdx]) {
+      mediaGalleryIdx = nextIdx;
+      const target = imgScrollPages[nextIdx];
+      const im = target.querySelector('img');
+      if (im && im.dataset.src && !im.src) im.src = im.dataset.src;
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      const it = mediaGallery[nextIdx];
+      activePreviewItem = it;
+      $('dlg-preview-title').textContent = it.name;
+      $('dlg-preview-sub').textContent = `${fmtBytes(it.size || 0)} · ${fmtTime(it.mtime_ms)}`;
+      previewCounter.textContent = `${nextIdx + 1}/${mediaGallery.length}`;
+      return;
+    }
+    mediaGalleryIdx = nextIdx;
     renderPreviewItem(mediaGallery[mediaGalleryIdx]);
   }
 
@@ -4169,7 +4386,7 @@ dialog::backdrop {
   }, { passive: true });
   previewStage.addEventListener('touchend', (e) => {
     if (mediaGallery.length <= 1 || !e.changedTouches.length) return;
-    if (previewStage.querySelector('img.zoomed') || previewStage.querySelector('video')) return;
+    if (previewStage.classList.contains('img-scroll-mode') || previewStage.querySelector('img.zoomed') || previewStage.querySelector('video')) return;
     const dx = e.changedTouches[0].clientX - touchStartX;
     const dy = e.changedTouches[0].clientY - touchStartY;
     if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4) {
@@ -4184,6 +4401,7 @@ dialog::backdrop {
     clearPreviewStage();
     videoCtrlBar.hidden = true;
     videoSkipBtns.hidden = true;
+    btnImgMode.hidden = true;
     btnPdfOpen.hidden = true;
     previewNav.hidden = true;
     previewFoot.hidden = true;
