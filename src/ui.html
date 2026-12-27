@@ -1083,10 +1083,14 @@ dialog::backdrop {
   color: var(--muted);
 }
 
+.video-q-group[hidden] {
+  display: none;
+}
+
 .video-q-group select {
-  min-block-size: 32px;
-  padding: 4px 8px;
-  font-size: 0.82rem;
+  min-block-size: 30px;
+  padding: 3px 7px;
+  font-size: 0.8rem;
 }
 
 .video-seek-row {
@@ -1599,9 +1603,6 @@ dialog::backdrop {
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
       </button>
     </div>
-    <div id="preview-stage" class="preview-stage">
-      <div id="boost-indicator" class="boost-indicator" hidden>⚡ 1.5× »</div>
-    </div>
     <div id="video-controls-bar" class="video-controls-bar" hidden>
       <div class="video-ctrl-row">
         <div class="video-q-group">
@@ -1631,11 +1632,14 @@ dialog::backdrop {
           <button type="button" id="btn-hand-preview" class="btn hand-btn" title="切换左右手布局（本设备长期记忆）" aria-label="切换左右手模式">✋ 右手</button>
         </div>
       </div>
-      <div id="video-seek-row" class="video-seek-row" hidden>
-        <span id="video-time-cur" class="video-time-label">00:00</span>
-        <input id="video-seek-slider" class="video-seek-slider" type="range" min="0" max="100" step="1" value="0" aria-label="视频进度跳转">
-        <span id="video-time-dur" class="video-time-label">00:00</span>
-      </div>
+    </div>
+    <div id="preview-stage" class="preview-stage">
+      <div id="boost-indicator" class="boost-indicator" hidden>⚡ 1.5× »</div>
+    </div>
+    <div id="video-seek-row" class="video-seek-row" hidden>
+      <span id="video-time-cur" class="video-time-label">00:00</span>
+      <input id="video-seek-slider" class="video-seek-slider" type="range" min="0" max="100" step="1" value="0" aria-label="视频进度跳转">
+      <span id="video-time-dur" class="video-time-label">00:00</span>
     </div>
     <div id="preview-foot" class="preview-foot" hidden>
       <div id="preview-nav" class="preview-nav" hidden>
