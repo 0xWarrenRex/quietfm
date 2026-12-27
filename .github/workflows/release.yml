@@ -93,6 +93,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -117,7 +119,27 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
           else
+            PREV_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
+            TAG_MSG=$(git for-each-ref "refs/tags/${TAG}" --format='%(contents)' | sed '/^[[:space:]]*$/d')
+            {
+              echo "## QuietFM ${TAG}"
+              echo ""
+              if [ -n "$TAG_MSG" ]; then
+                echo "$TAG_MSG" | while IFS= read -r line; do
+                  case "$line" in
+                    -*|•*) echo "$line" ;;
+                    *) echo "- $line" ;;
+                  esac
+                done
+              elif [ -n "$PREV_TAG" ]; then
+                git log "${PREV_TAG}..${TAG}" --pretty=format:'- %s'
+                echo ""
+              else
+                git log -n 1 "${TAG}" --pretty=format:'- %s'
+                echo ""
+              fi
+            } > release-notes.md
             gh release create "$TAG" release-assets/* \
               --title "QuietFM $TAG" \
-              --generate-notes
+              --notes-file release-notes.md
           fi
