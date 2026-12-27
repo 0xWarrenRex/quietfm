@@ -99,13 +99,10 @@ html.modal-open,
 body.modal-open {
   overflow: hidden !important;
   overscroll-behavior: none !important;
+  touch-action: none !important;
 }
 
 body.modal-open .app {
-  position: fixed;
-  inset-inline: 0;
-  inset-block-start: calc(-1 * var(--lock-scroll-y, 0px));
-  inline-size: 100%;
   pointer-events: none !important;
   touch-action: none !important;
   user-select: none !important;
@@ -2108,15 +2105,12 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
   const dlgPreview = $('dlg-preview');
   const allDialogs = [dlgDelete, dlgRename, dlgMove, dlgMkdir, dlgCache, dlgPreview];
 
-  // Freeze background list completely while any modal dialog is open (including iOS Safari touch-scroll lock)
+  // Freeze background list completely while any modal dialog is open without tearing down the scroll layer
   let bgLocked = false;
-  let lockedScrollY = 0;
 
   function lockBackgroundForModal() {
     if (bgLocked) return;
     bgLocked = true;
-    lockedScrollY = window.scrollY || document.documentElement.scrollTop || 0;
-    document.documentElement.style.setProperty('--lock-scroll-y', `${lockedScrollY}px`);
     document.documentElement.classList.add('modal-open');
     document.body.classList.add('modal-open');
     if (appRoot) {
@@ -2131,13 +2125,20 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
     bgLocked = false;
     document.documentElement.classList.remove('modal-open');
     document.body.classList.remove('modal-open');
-    document.documentElement.style.removeProperty('--lock-scroll-y');
     if (appRoot) {
       appRoot.inert = false;
       appRoot.removeAttribute('aria-hidden');
     }
-    window.scrollTo(0, lockedScrollY);
   }
+
+  // Block iOS Safari touch-scroll bleed outside open modal scrollable areas while keeping .app scroll layer intact
+  document.addEventListener('touchmove', (e) => {
+    if (!bgLocked) return;
+    if (e.target.closest && e.target.closest('dialog[open] .preview-stage, dialog[open] input[type="range"], dialog[open] textarea, dialog[open] pre')) {
+      return;
+    }
+    if (e.cancelable) e.preventDefault();
+  }, { passive: false });
 
   function openModal(dlg) {
     lockBackgroundForModal();
@@ -2146,11 +2147,6 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
 
   for (const d of allDialogs) {
     d.addEventListener('close', unlockBackgroundIfIdle);
-    // Block touch-scroll bleed through backdrop / non-scrollable dialog areas on iOS Safari
-    d.addEventListener('touchmove', (e) => {
-      if (e.target.closest('.preview-stage, input[type="range"], textarea, pre')) return;
-      e.preventDefault();
-    }, { passive: false });
   }
   const previewStage = $('preview-stage');
   const previewSwipePill = $('preview-swipe-pill');
@@ -4711,7 +4707,7 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
       resetImgSwipeVisuals(true);
       return;
     }
-    dlgPreview.style.transition = 'transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease, border-radius 0.24s ease';
+    dlgPreview.style.transition = 'transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease';
     dlgPreview.style.transform = 'translate3d(0, 0, 0) scale(1)';
     dlgPreview.style.borderRadius = '0px';
     dlgPreview.style.opacity = '1';
@@ -4721,29 +4717,35 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
       if (!imgCloseSwipeActive && !imgDismissAnimating) {
         resetImgSwipeVisuals(true);
       }
-    }, 250);
+    }, 210);
   }
 
   function commitImgSwipeDismiss() {
     imgCloseSwipeActive = false;
     imgSwipeLocked = false;
     imgDismissAnimating = true;
+    // Pop modal history guard right as dismiss begins so Safari finishes popstate during the shrink animation,
+    // instead of stalling scroll momentum after the list becomes interactive.
+    if (previewPushedHistory) {
+      previewPushedHistory = false;
+      ignoreNextPopstate = true;
+      try { history.back(); } catch { ignoreNextPopstate = false; }
+    }
     const reduced = !!(reducedMotionMq && reducedMotionMq.matches);
     if (reduced) {
       dlgPreview.close('close');
       return;
     }
     dlgPreview.classList.add('img-dismissing');
-    dlgPreview.style.transition = 'transform 0.24s cubic-bezier(0.32, 0.72, 0, 1), opacity 0.22s ease, border-radius 0.24s ease';
+    dlgPreview.style.transition = 'transform 0.16s cubic-bezier(0.2, 0.85, 0.3, 1), opacity 0.15s ease';
     dlgPreview.style.transform = 'translate3d(0, 34vh, 0) scale(0.08)';
-    dlgPreview.style.borderRadius = '32px';
     dlgPreview.style.opacity = '0';
     dlgPreview.style.setProperty('--img-backdrop-alpha', '0');
     clearTimeout(imgDismissTimer);
     imgDismissTimer = setTimeout(() => {
       imgDismissTimer = null;
       if (dlgPreview.open) dlgPreview.close('close');
-    }, 235);
+    }, 160);
   }
 
   previewStage.addEventListener('touchstart', (e) => {
@@ -4850,7 +4852,11 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
       ignoreNextPopstate = true;
       try { history.back(); } catch { ignoreNextPopstate = false; }
     }
-    if (visibleThumbs.size > 0) scheduleThumbPump();
+    if (visibleThumbs.size > 0) {
+      setTimeout(() => {
+        if (!dlgPreview.open && visibleThumbs.size > 0) scheduleThumbPump();
+      }, 180);
+    }
   });
 
   // Safari fallback for closedby="any" light dismiss
