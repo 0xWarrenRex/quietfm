@@ -1895,19 +1895,176 @@ dialog::backdrop {
   applyHandedness();
   applySkipStepUi();
 
-  // Lazy thumbnail observer (only loads videos visible in viewport to keep disks quiet)
-  const thumbObserver = typeof IntersectionObserver !== 'undefined'
-    ? new IntersectionObserver((entries) => {
+  // Strict viewport-only lazy thumbnail scheduler (aborts off-screen fetches, 0 eager global loading)
+  const tableWrapper = table.closest('.table-wrapper');
+  let thumbObserver = null;
+  const visibleThumbs = new Set();
+  const inflightThumbs = new Map();
+  const thumbBlobUrls = [];
+  let thumbScheduleTimer = null;
+  let thumbAttachRaf = 0;
+  const MAX_THUMB_FETCH = 2;
+
+  function resetThumbLoader() {
+    cancelAnimationFrame(thumbAttachRaf);
+    clearTimeout(thumbScheduleTimer);
+    thumbScheduleTimer = null;
+    if (thumbObserver) {
+      thumbObserver.disconnect();
+      thumbObserver = null;
+    }
+    for (const ctrl of inflightThumbs.values()) {
+      try { ctrl.abort(); } catch {}
+    }
+    inflightThumbs.clear();
+    visibleThumbs.clear();
+    while (thumbBlobUrls.length) {
+      try { URL.revokeObjectURL(thumbBlobUrls.pop()); } catch {}
+    }
+  }
+
+  function isThumbViewportRect(img) {
+    if (!img.isConnected) return false;
+    const r = img.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) return false;
+    const useWrap = tableWrapper && getComputedStyle(tableWrapper).overflowY !== 'visible';
+    if (useWrap) {
+      const wr = tableWrapper.getBoundingClientRect();
+      return r.bottom >= wr.top - 30 && r.top <= wr.bottom + 30;
+    }
+    return r.bottom >= -30 && r.top <= window.innerHeight + 30;
+  }
+
+  function pumpThumbQueue() {
+    if (dlgPreview.open) return;
+    for (const img of [...visibleThumbs]) {
+      const st = img.dataset.thumbState || '';
+      if (!img.isConnected || st === 'done' || st === 'err') {
+        visibleThumbs.delete(img);
+        continue;
+      }
+      if (!isThumbViewportRect(img)) {
+        visibleThumbs.delete(img);
+        const ctrl = inflightThumbs.get(img);
+        if (ctrl) {
+          inflightThumbs.delete(img);
+          try { ctrl.abort(); } catch {}
+        }
+      }
+    }
+
+    while (inflightThumbs.size < MAX_THUMB_FETCH) {
+      let nextImg = null;
+      for (const img of visibleThumbs) {
+        if (!inflightThumbs.has(img) && !img.dataset.thumbState) {
+          nextImg = img;
+          break;
+        }
+      }
+      if (!nextImg) break;
+      const url = nextImg.dataset.thumbSrc;
+      if (!url) {
+        visibleThumbs.delete(nextImg);
+        continue;
+      }
+      const ctrl = new AbortController();
+      nextImg.dataset.thumbState = 'loading';
+      inflightThumbs.set(nextImg, ctrl);
+      const targetImg = nextImg;
+      fetch(url, { cache: 'force-cache', signal: ctrl.signal })
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.blob();
+        })
+        .then((blob) => {
+          if (!targetImg.isConnected) return;
+          const objUrl = URL.createObjectURL(blob);
+          thumbBlobUrls.push(objUrl);
+          targetImg.dataset.thumbState = 'done';
+          targetImg.src = objUrl;
+          targetImg.classList.add('loaded');
+          visibleThumbs.delete(targetImg);
+          if (thumbObserver) thumbObserver.unobserve(targetImg);
+        })
+        .catch((err) => {
+          if (err && err.name === 'AbortError') {
+            if (targetImg.dataset.thumbState === 'loading') targetImg.dataset.thumbState = '';
+            return;
+          }
+          targetImg.dataset.thumbState = 'err';
+          visibleThumbs.delete(targetImg);
+          if (thumbObserver) thumbObserver.unobserve(targetImg);
+          const box = targetImg.closest('.vthumb-box');
+          if (box) {
+            box.replaceChildren();
+            box.classList.add('fallback');
+            box.textContent = '🎬';
+          }
+        })
+        .finally(() => {
+          if (inflightThumbs.get(targetImg) === ctrl) {
+            inflightThumbs.delete(targetImg);
+          }
+          if (visibleThumbs.size > 0) pumpThumbQueue();
+        });
+    }
+  }
+
+  function scheduleThumbPump() {
+    clearTimeout(thumbScheduleTimer);
+    thumbScheduleTimer = setTimeout(pumpThumbQueue, 120);
+  }
+
+  function attachVisibleThumbObserver() {
+    cancelAnimationFrame(thumbAttachRaf);
+    if (thumbObserver) {
+      thumbObserver.disconnect();
+      thumbObserver = null;
+    }
+    visibleThumbs.clear();
+
+    const imgs = [...tbody.querySelectorAll('img[data-thumb-src]')].filter(
+      (im) => im.dataset.thumbState !== 'done' && im.dataset.thumbState !== 'err'
+    );
+    if (!imgs.length) return;
+
+    thumbAttachRaf = requestAnimationFrame(() => {
+      const useWrap = tableWrapper && getComputedStyle(tableWrapper).overflowY !== 'visible';
+      if (typeof IntersectionObserver === 'undefined') {
+        for (const im of imgs) {
+          if (isThumbViewportRect(im)) visibleThumbs.add(im);
+        }
+        scheduleThumbPump();
+        return;
+      }
+      thumbObserver = new IntersectionObserver((entries) => {
         for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
           const img = entry.target;
-          thumbObserver.unobserve(img);
-          if (img.dataset.thumbSrc && !img.src) {
-            img.src = img.dataset.thumbSrc;
+          if (entry.isIntersecting) {
+            if (img.dataset.thumbState !== 'done' && img.dataset.thumbState !== 'err') {
+              visibleThumbs.add(img);
+            }
+          } else {
+            visibleThumbs.delete(img);
+            const ctrl = inflightThumbs.get(img);
+            if (ctrl) {
+              inflightThumbs.delete(img);
+              try { ctrl.abort(); } catch {}
+            }
           }
         }
-      }, { rootMargin: '140px 0px' })
-    : null;
+        scheduleThumbPump();
+      }, {
+        root: useWrap ? tableWrapper : null,
+        rootMargin: '30px 0px',
+        threshold: 0.01,
+      });
+
+      for (const im of imgs) {
+        thumbObserver.observe(im);
+      }
+    });
+  }
 
   // Seek-bar live frame preview helper (throttled + in-memory cache)
   const seekFrameCache = new Map();
@@ -2467,6 +2624,7 @@ dialog::backdrop {
   window.addEventListener('resize', () => {
     if (isMenuOpen()) closeActionMenu(false);
     if (dlgPreview.open) applyPreviewOffsetY(prefs.previewY || 0);
+    attachVisibleThumbObserver();
   });
 
   /* ---------- Breadcrumbs & Rows ---------- */
@@ -2530,21 +2688,8 @@ dialog::backdrop {
       box.className = 'vthumb-box';
       const img = document.createElement('img');
       img.alt = '';
-      img.loading = 'lazy';
       img.decoding = 'async';
-      const thumbUrl = `/api/video/thumb?path=${encodeURIComponent(item.path)}&m=${item.mtime_ms || 0}`;
-      img.addEventListener('load', () => img.classList.add('loaded'));
-      img.addEventListener('error', () => {
-        box.replaceChildren();
-        box.classList.add('fallback');
-        box.textContent = '🎬';
-      });
-      if (thumbObserver) {
-        img.dataset.thumbSrc = thumbUrl;
-        thumbObserver.observe(img);
-      } else {
-        img.src = thumbUrl;
-      }
+      img.dataset.thumbSrc = `/api/video/thumb?path=${encodeURIComponent(item.path)}&m=${item.mtime_ms || 0}`;
       const playDot = document.createElement('span');
       playDot.className = 'vthumb-play';
       playDot.setAttribute('aria-hidden', 'true');
@@ -2763,6 +2908,7 @@ dialog::backdrop {
     if ([...mobileSort.options].some((o) => o.value === val)) {
       mobileSort.value = val;
     }
+    attachVisibleThumbObserver();
   }
 
   function sortByButton(button) {
@@ -2788,6 +2934,7 @@ dialog::backdrop {
 
   async function loadDir(path, silent) {
     closeActionMenu(false);
+    resetThumbLoader();
     currentPath = path || '';
     currentMode = 'list';
     renderBreadcrumbs(currentPath, false);
@@ -2834,6 +2981,7 @@ dialog::backdrop {
         for (const it of items) frag.appendChild(createRow(it, data.total_size, false));
         tbody.appendChild(frag);
         applyCurrentSort();
+        attachVisibleThumbObserver();
       }
       if (!silent) history.replaceState(null, '', currentPath ? `#${encodeURIComponent(currentPath)}` : '#');
     } catch (e) {
@@ -2843,6 +2991,7 @@ dialog::backdrop {
 
   async function runSearch() {
     closeActionMenu(false);
+    resetThumbLoader();
     const q = searchInput.value.trim();
     const kind = kindSelect.value;
     if (!q && kind === 'all') {
@@ -2885,6 +3034,7 @@ dialog::backdrop {
         const frag = document.createDocumentFragment();
         for (const h of data.hits) frag.appendChild(createRow(h, 0, true));
         tbody.appendChild(frag);
+        attachVisibleThumbObserver();
       }
     } catch (e) {
       showToast(`搜索失败: ${e.message}`);
@@ -3439,6 +3589,12 @@ dialog::backdrop {
   });
 
   function openPreview(item) {
+    // Pause & abort any background list thumbnail fetches so playback gets full disk/GPU priority
+    clearTimeout(thumbScheduleTimer);
+    for (const [img, ctrl] of [...inflightThumbs.entries()]) {
+      inflightThumbs.delete(img);
+      try { ctrl.abort(); } catch {}
+    }
     if (isDirectMedia(item)) {
       const ordered = [...tbody.rows].map((r) => r._item).filter(isDirectMedia);
       mediaGallery = ordered.length ? ordered : currentItems.filter(isDirectMedia);
@@ -3501,6 +3657,7 @@ dialog::backdrop {
     activeVideoMeta = null;
     mediaGallery = [];
     mediaGalleryIdx = -1;
+    if (visibleThumbs.size > 0) scheduleThumbPump();
   });
 
   // Safari fallback for closedby="any" light dismiss
