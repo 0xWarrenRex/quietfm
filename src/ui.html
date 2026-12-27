@@ -1039,12 +1039,143 @@ dialog::backdrop {
   inset-inline-end: 8px;
   padding: 2px 8px;
   border-radius: 999px;
-  background: rgb(0 0 0 / 0.56);
-  color: #e2e8f0;
+  background: rgb(0 0 0 / 0.45);
+  color: rgb(255 255 255 / 0.82);
   font-size: 0.72rem;
   font-variant-numeric: tabular-nums;
   pointer-events: none;
   z-index: 2;
+}
+
+/* Edge-to-edge fullscreen image viewing mode with implicit translucent floating controls */
+dialog#dlg-preview.image-fullscreen {
+  inline-size: 100vw;
+  max-inline-size: 100vw;
+  block-size: 100dvh;
+  max-block-size: 100dvh;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: #000;
+  transform: none !important;
+  box-shadow: none;
+  overflow: hidden;
+}
+
+dialog#dlg-preview.image-fullscreen .preview-drag-handle,
+dialog#dlg-preview.image-fullscreen .preview-head {
+  display: none;
+}
+
+dialog#dlg-preview.image-fullscreen .dlg-body {
+  padding: 0;
+  gap: 0;
+  block-size: 100%;
+  position: relative;
+}
+
+dialog#dlg-preview.image-fullscreen .preview-stage {
+  flex: 1;
+  min-block-size: 0;
+  block-size: 100%;
+  max-block-size: 100dvh;
+  border-radius: 0;
+  padding: 0;
+  background: #000;
+}
+
+dialog#dlg-preview.image-fullscreen .preview-stage.img-scroll-mode {
+  padding: 0;
+  max-block-size: 100dvh;
+}
+
+dialog#dlg-preview.image-fullscreen .img-scroll-list {
+  gap: 3px;
+}
+
+dialog#dlg-preview.image-fullscreen .img-page,
+dialog#dlg-preview.image-fullscreen .preview-stage img {
+  border-radius: 0;
+}
+
+dialog#dlg-preview.image-fullscreen .preview-stage:not(.img-scroll-mode) img:not(.zoomed) {
+  max-inline-size: 100vw;
+  max-block-size: 100dvh;
+}
+
+.float-close-btn {
+  position: fixed;
+  inset-block-start: max(12px, env(safe-area-inset-top));
+  inset-inline-end: 12px;
+  z-index: 40;
+  inline-size: 40px;
+  block-size: 40px;
+  border-radius: 999px;
+  border: 1px solid rgb(255 255 255 / 0.2);
+  background: rgb(0 0 0 / 0.36);
+  color: rgb(255 255 255 / 0.92);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: opacity 0.28s ease, background-color 0.15s ease;
+}
+
+.float-close-btn[hidden] {
+  display: none;
+}
+
+:root[data-hand="left"] .float-close-btn {
+  inset-inline-end: auto;
+  inset-inline-start: 12px;
+}
+
+.float-close-btn:hover {
+  background: rgb(0 0 0 / 0.65);
+  opacity: 1 !important;
+}
+
+dialog#dlg-preview.image-fullscreen .preview-foot {
+  position: fixed;
+  inset-block-end: max(12px, env(safe-area-inset-bottom));
+  inset-inline: 12px;
+  z-index: 35;
+  pointer-events: none;
+  transition: opacity 0.28s ease;
+}
+
+dialog#dlg-preview.image-fullscreen .preview-foot > * {
+  pointer-events: auto;
+}
+
+dialog#dlg-preview.image-fullscreen .preview-foot .btn-ico,
+dialog#dlg-preview.image-fullscreen .preview-foot .btn {
+  background: rgb(0 0 0 / 0.38);
+  color: rgb(255 255 255 / 0.92);
+  border-color: rgb(255 255 255 / 0.18);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+dialog#dlg-preview.image-fullscreen .preview-foot .preview-counter {
+  background: rgb(0 0 0 / 0.36);
+  color: rgb(255 255 255 / 0.9);
+  padding: 4px 9px;
+  border-radius: 999px;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+dialog#dlg-preview.image-fullscreen.hud-dim .float-close-btn,
+dialog#dlg-preview.image-fullscreen.hud-dim .preview-foot {
+  opacity: 0.22;
+}
+
+dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
+  opacity: 0.35;
 }
 
 .preview-stage video {
@@ -1832,6 +1963,9 @@ dialog::backdrop {
 
 <dialog id="dlg-preview" closedby="any" aria-labelledby="dlg-preview-title">
   <div id="preview-swipe-pill" class="swipe-back-pill" aria-hidden="true">‹ 关闭图片</div>
+  <button type="button" id="btn-img-close-float" class="float-close-btn" aria-label="关闭图片" title="关闭" hidden>
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+  </button>
   <div id="preview-drag-handle" class="preview-drag-handle" title="按住上下拖动窗口位置（双击居中）" aria-label="拖动调整播放窗口上下位置">
     <span class="drag-pill" aria-hidden="true"></span>
   </div>
@@ -1993,6 +2127,7 @@ dialog::backdrop {
   }
   const previewStage = $('preview-stage');
   const previewSwipePill = $('preview-swipe-pill');
+  const btnImgCloseFloat = $('btn-img-close-float');
   const previewFoot = $('preview-foot');
   const previewNav = $('preview-nav');
   const previewCounter = $('preview-counter');
@@ -2717,6 +2852,25 @@ dialog::backdrop {
   let imgScrollLoader = null;
   let imgScrollTracker = null;
   let imgScrollPages = [];
+  let imgHudDimTimer = null;
+
+  function wakeImageHud(autoDim) {
+    clearTimeout(imgHudDimTimer);
+    dlgPreview.classList.remove('hud-dim');
+    if (autoDim && dlgPreview.classList.contains('image-fullscreen')) {
+      imgHudDimTimer = setTimeout(() => {
+        if (dlgPreview.open && dlgPreview.classList.contains('image-fullscreen')) {
+          dlgPreview.classList.add('hud-dim');
+        }
+      }, 2000);
+    }
+  }
+
+  function exitImageFullscreenUi() {
+    clearTimeout(imgHudDimTimer);
+    dlgPreview.classList.remove('image-fullscreen', 'hud-dim');
+    btnImgCloseFloat.hidden = true;
+  }
 
   function disconnectImgScrollObservers() {
     if (imgScrollLoader) { imgScrollLoader.disconnect(); imgScrollLoader = null; }
@@ -4037,6 +4191,7 @@ dialog::backdrop {
     videoSkipBtns.hidden = true;
     btnImgMode.hidden = true;
     btnPdfOpen.hidden = true;
+    exitImageFullscreenUi();
 
     $('dlg-preview-title').textContent = item.name;
     $('dlg-preview-sub').textContent = `${fmtBytes(item.size || 0)} · ${fmtTime(item.mtime_ms)}`;
@@ -4125,6 +4280,9 @@ dialog::backdrop {
       await startVideoPlayback(item, meta, defaultMode, '1080p', 0, reqId);
     } else if (kind === 'image') {
       previewStage.classList.add('media-dark');
+      dlgPreview.classList.add('image-fullscreen');
+      btnImgCloseFloat.hidden = false;
+      wakeImageHud(true);
       const useScrollMode = prefs.imgMode === 'scroll' && mediaGallery.length > 1;
       if (mediaGallery.length > 1) {
         applyImgModeBtn();
@@ -4139,7 +4297,10 @@ dialog::backdrop {
         img.alt = item.name;
         img.decoding = 'async';
         img.title = '点击切换缩放';
-        img.addEventListener('click', () => img.classList.toggle('zoomed'));
+        img.addEventListener('click', () => {
+          img.classList.toggle('zoomed');
+          wakeImageHud(true);
+        });
         img.addEventListener('error', () => {
           clearPreviewStage();
           const fb = document.createElement('div');
@@ -4448,6 +4609,22 @@ dialog::backdrop {
     renderPreviewItem(mediaGallery[mediaGalleryIdx]);
   }
 
+  btnImgCloseFloat.addEventListener('click', () => dlgPreview.close('close'));
+  previewStage.addEventListener('click', (e) => {
+    if (!dlgPreview.classList.contains('image-fullscreen')) return;
+    if (!previewStage.classList.contains('img-scroll-mode')) return;
+    if (e.target.closest('button, a')) return;
+    if (dlgPreview.classList.contains('hud-dim')) {
+      wakeImageHud(true);
+    } else {
+      clearTimeout(imgHudDimTimer);
+      dlgPreview.classList.add('hud-dim');
+    }
+  });
+  previewFoot.addEventListener('pointerdown', () => {
+    if (dlgPreview.classList.contains('image-fullscreen')) wakeImageHud(true);
+  });
+
   $('btn-prev-media').addEventListener('click', () => stepMedia(-1));
   $('btn-next-media').addEventListener('click', () => stepMedia(1));
   $('btn-preview-x').addEventListener('click', () => dlgPreview.close('close'));
@@ -4537,6 +4714,7 @@ dialog::backdrop {
   dlgPreview.addEventListener('close', () => {
     dlgPreview.returnValue = '';
     resetPreviewSwipePill();
+    exitImageFullscreenUi();
     previewReqSeq++;
     stopActiveMedia(true);
     clearPreviewStage();
