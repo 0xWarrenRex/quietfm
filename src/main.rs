@@ -2,6 +2,7 @@ mod http;
 mod index;
 mod json;
 mod sha256;
+mod transcode;
 
 use std::env;
 use std::path::PathBuf;
@@ -10,11 +11,14 @@ use std::sync::Arc;
 use std::thread;
 
 use crate::index::FileIndex;
+use crate::transcode::Transcoder;
 
 fn main() {
     let mut root = PathBuf::from("/mnt");
     let mut bind = String::from("0.0.0.0:8090");
     let mut manifest = PathBuf::from("/root/quietfm/manifest.tsv");
+    let mut ffmpeg_path: Option<PathBuf> = None;
+    let mut ffprobe_path: Option<PathBuf> = None;
     let mut quiet = true;
     let mut sync_on_start = false;
 
@@ -36,12 +40,22 @@ fn main() {
                     manifest = PathBuf::from(v);
                 }
             }
+            "--ffmpeg" => {
+                if let Some(v) = args.next() {
+                    ffmpeg_path = Some(PathBuf::from(v));
+                }
+            }
+            "--ffprobe" => {
+                if let Some(v) = args.next() {
+                    ffprobe_path = Some(PathBuf::from(v));
+                }
+            }
             "--verbose" => quiet = false,
             "--quiet" => quiet = true,
             "--sync-on-start" => sync_on_start = true,
             "-h" | "--help" => {
                 println!(
-                    "quietfm [--root DIR] [--bind ADDR:PORT] [--manifest FILE] [--quiet|--verbose] [--sync-on-start]"
+                    "quietfm [--root DIR] [--bind ADDR:PORT] [--manifest FILE] [--ffmpeg BIN] [--ffprobe BIN] [--quiet|--verbose] [--sync-on-start]"
                 );
                 return;
             }
@@ -57,6 +71,8 @@ fn main() {
         }
     };
 
+    let transcoder = Transcoder::detect(ffmpeg_path, ffprobe_path);
+
     // Only touch the disk on startup if no manifest exists yet (or explicitly requested).
     if !idx.has_data() || sync_on_start {
         let bg = Arc::clone(&idx);
@@ -65,7 +81,7 @@ fn main() {
         });
     }
 
-    if let Err(e) = http::serve(&bind, idx, quiet) {
+    if let Err(e) = http::serve(&bind, idx, transcoder, quiet) {
         eprintln!("error: {}", e);
         process::exit(1);
     }

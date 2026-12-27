@@ -19,7 +19,10 @@ Lightweight, quiet, multi-disk web file manager written in pure Rust with zero t
   - 自动识别挂载点，阻止对任意硬盘根目录执行删除、重命名或移动；跨文件系统移动自动回退安全拷贝+清理。
 - **移动端深度优化 + 直接播视频/看图 · Mobile-First UI & Media Viewer**
   - 移动端自动隐藏数量与 Hash，精简为紧凑双行列表；操作默认折叠为三点按钮（`⋯`），移动端底部弹出操作栏、桌面端锚点下拉菜单。
-  - 点击文件名即可直接播放视频（支持 HTTP Range 拖动与移动端 `playsinline`）或大图灯箱查看图片（支持缩放与左右滑动切换）。
+  - 点击文件名即可直接播放视频或大图灯箱查看图片（支持缩放与左右滑动切换）。
+- **实时转封装 / 硬件转码与画质切换 · Real-Time Remux / Transcode & Quality Selector**
+  - 自动检测 FFmpeg 与 Intel VA-API 核显硬件加速（支持 `h264_vaapi` + `scale_vaapi` 全硬件链路及 `libx264` 软编兜底）。
+  - **默认以 1080p 压缩画质播放**（不默认播放原画），支持按需切换 `1080p` / `720p` / `480p` / `原画转封装 (Remux)` / `原画直通`，同时兼容桌面浏览器零临时文件 fMP4 实时流与 iPhone/Safari 内存盘原生 HLS 流，支持全片任意时间点拖拽跳转。
 - **极致轻量 · Tiny Footprint**
   - 零外部 Rust Crate 依赖，纯标准库静态 musl 单文件（约 **700 KB**），运行内存约 **5 MB**（3 万+ 文件实测）。
 
@@ -78,7 +81,10 @@ quietfm [--root DIR] [--bind ADDR:PORT] [--manifest FILE] [--quiet|--verbose] [-
 | `GET /api/status` | 服务状态、硬盘数、全局递归统计与根 Merkle Hash |
 | `GET /api/list?path=<rel>` | 列出目录内容、每层递归统计、挂载信息与 Hash |
 | `GET /api/search?q=<kw>&kind=<type>&path=<scope>&limit=300` | 纯内存多关键词全盘秒搜（`0` 查盘） |
-| `GET /api/raw?path=<rel>[&download=1]` | 文件流式传输（支持 `Range` 视频拖动）与下载 |
+| `GET /api/raw?path=<rel>[&download=1]` | 文件流式传输（支持 `Range` 原画拖动）与下载 |
+| `GET /api/video/info?path=<rel>` | 探测视频分辨率、时长、编码及可用硬件转码引擎 |
+| `GET /api/video/stream?path=<rel>&q=1080p\|720p\|480p\|remux&t=<sec>` | 实时转码/转封装 fMP4 视频流（零临时文件） |
+| `POST /api/video/hls/start` / `POST /api/video/hls/stop` | 启动/停止内存盘 HLS 转码会话（适配 iPhone/Safari） |
 | `POST /api/sync` | 触发同步：`{"mode":"fast"|"deep","path":"","async":"0"|"1"}` |
 | `POST /api/mkdir` | 新建目录：`{"parent":"sda1","name":"new_dir"}` |
 | `POST /api/rename` | 重命名：`{"path":"sda1/a","new_name":"b"}` |

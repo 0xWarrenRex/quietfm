@@ -919,6 +919,79 @@ dialog::backdrop {
   flex-wrap: wrap;
 }
 
+.video-controls-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.video-controls-bar[hidden] {
+  display: none;
+}
+
+.video-ctrl-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.video-q-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.video-q-group select {
+  min-block-size: 32px;
+  padding: 4px 8px;
+  font-size: 0.82rem;
+}
+
+.video-seek-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.video-seek-row[hidden] {
+  display: none;
+}
+
+.video-seek-slider {
+  flex: 1;
+  min-inline-size: 120px;
+  cursor: pointer;
+}
+
+.video-time-label {
+  font-size: 0.78rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.btn.xs {
+  font-size: 0.76rem;
+  padding: 3px 8px;
+  min-block-size: 28px;
+  border-radius: 6px;
+}
+
+.preview-loading {
+  padding: 28px 16px;
+  color: #cbd5e1;
+  font-size: 0.88rem;
+  text-align: center;
+}
+
 .preview-nav {
   display: inline-flex;
   align-items: center;
@@ -1362,6 +1435,30 @@ dialog::backdrop {
       <button type="button" id="btn-preview-x" class="btn-close-x" aria-label="关闭预览">×</button>
     </div>
     <div id="preview-stage" class="preview-stage"></div>
+    <div id="video-controls-bar" class="video-controls-bar" hidden>
+      <div class="video-ctrl-row">
+        <div class="video-q-group">
+          <label for="video-quality">画质</label>
+          <select id="video-quality" aria-label="选择视频播放画质">
+            <option value="1080p">1080p 压缩（默认）</option>
+            <option value="720p">720p 流畅</option>
+            <option value="480p">480p 省流</option>
+            <option value="remux">原画转封装</option>
+            <option value="original">原画直通</option>
+          </select>
+          <span id="video-engine-tag" class="hash-tag"></span>
+        </div>
+        <div id="video-skip-btns" class="preview-nav" hidden>
+          <button type="button" id="btn-seek-back" class="btn xs">-15s</button>
+          <button type="button" id="btn-seek-fwd" class="btn xs">+30s</button>
+        </div>
+      </div>
+      <div id="video-seek-row" class="video-seek-row" hidden>
+        <span id="video-time-cur" class="video-time-label">00:00</span>
+        <input id="video-seek-slider" class="video-seek-slider" type="range" min="0" max="100" step="1" value="0" aria-label="视频进度跳转">
+        <span id="video-time-dur" class="video-time-label">00:00</span>
+      </div>
+    </div>
     <div class="preview-foot">
       <div id="preview-nav" class="preview-nav" hidden>
         <button type="button" id="btn-prev-media" class="btn">‹ 上一个</button>
@@ -1406,12 +1503,33 @@ dialog::backdrop {
   const previewStage = $('preview-stage');
   const previewNav = $('preview-nav');
   const previewCounter = $('preview-counter');
+  const videoCtrlBar = $('video-controls-bar');
+  const videoQualitySel = $('video-quality');
+  const videoEngineTag = $('video-engine-tag');
+  const videoSeekRow = $('video-seek-row');
+  const videoSkipBtns = $('video-skip-btns');
+  const videoSeekSlider = $('video-seek-slider');
+  const videoTimeCur = $('video-time-cur');
+  const videoTimeDur = $('video-time-dur');
+
+  const clientSid = 't_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+  const canNativeHls = (() => {
+    const v = document.createElement('video');
+    return v.canPlayType('application/vnd.apple.mpegurl') !== '';
+  })();
 
   let currentPath = '';
   let currentMode = 'list'; // 'list' | 'search'
   let currentItems = [];
   let mediaGallery = [];
   let mediaGalleryIdx = -1;
+  let activePreviewItem = null;
+  let activeVideoMeta = null;
+  let activeVideoQuality = '1080p';
+  let activeVideoOffset = 0;
+  let activeHlsId = '';
+  let previewReqSeq = 0;
+  let seekDragging = false;
   let pendingTarget = null;
   let activeMenuTrigger = null;
   let openMenuViaKeyboard = false;
@@ -2265,18 +2383,193 @@ dialog::backdrop {
   });
 
   /* ---------- Direct Video Player & Image Viewer ---------- */
-  function stopActiveMedia() {
+  function fmtDuration(sec) {
+    if (!Number.isFinite(sec) || sec <= 0) return '00:00';
+    const s = Math.floor(sec);
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    const pad = (n) => String(n).padStart(2, '0');
+    return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
+  }
+
+  function stopRemoteTranscode(useBeacon) {
+    const payload = JSON.stringify({ id: activeHlsId || '', sid: clientSid });
+    activeHlsId = '';
+    if (useBeacon && navigator.sendBeacon) {
+      try {
+        navigator.sendBeacon('/api/video/hls/stop', new Blob([payload], { type: 'application/json' }));
+        return;
+      } catch {}
+    }
+    fetch('/api/video/hls/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload,
+      keepalive: true,
+    }).catch(() => {});
+  }
+
+  function stopActiveMedia(stopServer) {
     for (const m of previewStage.querySelectorAll('video, audio')) {
       m.pause();
       m.removeAttribute('src');
       m.load();
     }
+    if (stopServer) {
+      stopRemoteTranscode(false);
+    }
   }
 
-  function renderPreviewItem(item) {
-    stopActiveMedia();
+  function currentGlobalVideoTime() {
+    const v = previewStage.querySelector('video');
+    const localT = v && Number.isFinite(v.currentTime) ? v.currentTime : 0;
+    return activeVideoQuality === 'original' ? localT : activeVideoOffset + localT;
+  }
+
+  function updateSeekUi(curSec, durSec) {
+    if (!durSec || durSec <= 0) return;
+    const clamped = Math.max(0, Math.min(durSec, curSec));
+    videoTimeCur.textContent = fmtDuration(clamped);
+    videoTimeDur.textContent = fmtDuration(durSec);
+    if (!seekDragging) {
+      videoSeekSlider.max = String(Math.floor(durSec));
+      videoSeekSlider.value = String(Math.floor(clamped));
+    }
+  }
+
+  function configureQualityOptions(meta) {
+    const canTranscode = !!(meta && meta.transcode);
+    const canRemux = !!(meta && meta.can_remux);
+    const srcH = meta && meta.height ? meta.height : 0;
+
+    for (const opt of videoQualitySel.options) {
+      if (opt.value === '1080p') {
+        opt.disabled = !canTranscode;
+        opt.textContent = srcH > 0 && srcH < 1080
+          ? `${srcH}p 压缩（默认）`
+          : '1080p 压缩（默认）';
+      } else if (opt.value === '720p') {
+        opt.disabled = !canTranscode;
+      } else if (opt.value === '480p') {
+        opt.disabled = !canTranscode;
+      } else if (opt.value === 'remux') {
+        opt.disabled = !canRemux;
+      } else if (opt.value === 'original') {
+        opt.disabled = false;
+      }
+    }
+
+    const eng = meta && meta.engine ? meta.engine : 'none';
+    videoEngineTag.textContent =
+      eng === 'vaapi' ? '核显硬编' :
+      eng === 'x264' ? '软编 x264' :
+      eng === 'remux' ? '转封装' : '直通模式';
+  }
+
+  async function startVideoPlayback(item, meta, quality, startSec, reqId) {
+    stopActiveMedia(true);
+    previewStage.textContent = '';
+    previewStage.classList.add('media-dark');
+
+    activeVideoQuality = quality;
+    activeVideoOffset = quality === 'original' ? 0 : Math.max(0, Math.floor(startSec || 0));
+    videoQualitySel.value = quality;
+
+    const dur = meta && meta.duration ? meta.duration : 0;
+    const showCustomSeek = quality !== 'original' && dur > 0;
+    videoSeekRow.hidden = !showCustomSeek;
+    videoSkipBtns.hidden = !showCustomSeek;
+    if (showCustomSeek) {
+      updateSeekUi(activeVideoOffset, dur);
+    }
+
+    const ext = getExt(item.name);
+    let srcUrl = '';
+
+    if (quality === 'original') {
+      srcUrl = `/api/raw?path=${encodeURIComponent(item.path)}`;
+    } else if (canNativeHls) {
+      const loading = document.createElement('div');
+      loading.className = 'preview-loading';
+      loading.textContent = `正在启动 ${quality === 'remux' ? '原画转封装' : quality + ' 压缩'} 流…`;
+      previewStage.appendChild(loading);
+      try {
+        const res = await apiPost('/api/video/hls/start', {
+          path: item.path,
+          q: quality,
+          t: String(activeVideoOffset),
+          sid: clientSid,
+        });
+        if (reqId !== previewReqSeq || !dlgPreview.open) {
+          stopRemoteTranscode(false);
+          return;
+        }
+        activeHlsId = res.id;
+        srcUrl = res.url;
+      } catch (e) {
+        if (reqId !== previewReqSeq) return;
+        previewStage.textContent = '';
+        const fb = document.createElement('div');
+        fb.className = 'preview-fallback';
+        fb.textContent = `转码启动失败（${e.message}），可尝试切换「原画直通」或下载原文件。`;
+        previewStage.appendChild(fb);
+        return;
+      }
+      previewStage.textContent = '';
+    } else {
+      srcUrl = `/api/video/stream?path=${encodeURIComponent(item.path)}&q=${encodeURIComponent(quality)}&t=${activeVideoOffset}&sid=${encodeURIComponent(clientSid)}&_=${Date.now()}`;
+    }
+
+    if (reqId !== previewReqSeq || !dlgPreview.open) return;
+
+    const v = document.createElement('video');
+    v.controls = true;
+    v.autoplay = true;
+    v.playsInline = true;
+    v.setAttribute('playsinline', '');
+    v.setAttribute('webkit-playsinline', '');
+    v.preload = 'auto';
+    v.src = srcUrl;
+
+    if (quality === 'original' && startSec > 1) {
+      v.addEventListener('loadedmetadata', () => {
+        try { v.currentTime = startSec; } catch {}
+      }, { once: true });
+    }
+
+    if (showCustomSeek) {
+      v.addEventListener('timeupdate', () => {
+        updateSeekUi(activeVideoOffset + (v.currentTime || 0), dur);
+      });
+    }
+
+    v.addEventListener('error', () => {
+      if (reqId !== previewReqSeq) return;
+      previewStage.textContent = '';
+      const fb = document.createElement('div');
+      fb.className = 'preview-fallback';
+      fb.textContent = quality === 'original'
+        ? `当前浏览器无法直接解码原画（.${ext}），请切换为「1080p 压缩」或下载原文件。`
+        : `该视频流播放中断，可尝试切换其他画质或点击「下载原文件」。`;
+      previewStage.appendChild(fb);
+    });
+
+    previewStage.appendChild(v);
+    const p = v.play();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  }
+
+  async function renderPreviewItem(item) {
+    const reqId = ++previewReqSeq;
+    activePreviewItem = item;
+    activeVideoMeta = null;
+    stopActiveMedia(true);
     previewStage.textContent = '';
     previewStage.classList.remove('media-dark');
+    videoCtrlBar.hidden = true;
+    videoSeekRow.hidden = true;
+    videoSkipBtns.hidden = true;
 
     $('dlg-preview-title').textContent = item.name;
     $('dlg-preview-sub').textContent = `${fmtBytes(item.size || 0)} · ${fmtTime(item.mtime_ms)}`;
@@ -2290,26 +2583,39 @@ dialog::backdrop {
     const kind = item.kind || 'other';
     const ext = getExt(item.name);
 
+    if (mediaGallery.length > 1 && mediaGalleryIdx >= 0) {
+      previewNav.hidden = false;
+      previewCounter.textContent = `${mediaGalleryIdx + 1} / ${mediaGallery.length}`;
+    } else {
+      previewNav.hidden = true;
+    }
+
     if (kind === 'video' && ext !== 'iso') {
       previewStage.classList.add('media-dark');
-      const v = document.createElement('video');
-      v.controls = true;
-      v.autoplay = true;
-      v.playsInline = true;
-      v.setAttribute('playsinline', '');
-      v.setAttribute('webkit-playsinline', '');
-      v.preload = 'auto';
-      v.src = rawUrl;
-      v.addEventListener('error', () => {
-        previewStage.textContent = '';
-        const fb = document.createElement('div');
-        fb.className = 'preview-fallback';
-        fb.textContent = `当前浏览器无法直接解码该视频格式（.${ext}），请点击「下载原文件」或用外部播放器播放。`;
-        previewStage.appendChild(fb);
-      });
-      previewStage.appendChild(v);
-      const p = v.play();
-      if (p && typeof p.catch === 'function') p.catch(() => {});
+      const loading = document.createElement('div');
+      loading.className = 'preview-loading';
+      loading.textContent = '正在分析视频参数并准备 1080p 压缩播放…';
+      previewStage.appendChild(loading);
+
+      let meta = null;
+      try {
+        meta = await apiGet(`/api/video/info?path=${encodeURIComponent(item.path)}`);
+      } catch {
+        meta = { transcode: false, can_remux: false, engine: 'none', default_quality: 'original', duration: 0, width: 0, height: 0, video_codec: '' };
+      }
+      if (reqId !== previewReqSeq || !dlgPreview.open) return;
+
+      activeVideoMeta = meta;
+      const specParts = [fmtBytes(item.size || 0)];
+      if (meta.width && meta.height) specParts.push(`${meta.width}×${meta.height}`);
+      if (meta.video_codec) specParts.push(meta.video_codec.toUpperCase());
+      if (meta.duration > 0) specParts.push(fmtDuration(meta.duration));
+      $('dlg-preview-sub').textContent = specParts.join(' · ');
+
+      configureQualityOptions(meta);
+      videoCtrlBar.hidden = false;
+      const defaultQ = meta.transcode ? '1080p' : 'original';
+      await startVideoPlayback(item, meta, defaultQ, 0, reqId);
     } else if (kind === 'image') {
       previewStage.classList.add('media-dark');
       const img = document.createElement('img');
@@ -2353,14 +2659,42 @@ dialog::backdrop {
       msg.textContent = `此格式（${ext || '未知'}，${fmtBytes(item.size || 0)}）暂不支持浏览器内嵌预览，请点击下方「下载原文件」。`;
       previewStage.appendChild(msg);
     }
-
-    if (mediaGallery.length > 1 && mediaGalleryIdx >= 0) {
-      previewNav.hidden = false;
-      previewCounter.textContent = `${mediaGalleryIdx + 1} / ${mediaGallery.length}`;
-    } else {
-      previewNav.hidden = true;
-    }
   }
+
+  videoQualitySel.addEventListener('change', () => {
+    if (!activePreviewItem || !activeVideoMeta) return;
+    const newQ = videoQualitySel.value;
+    const keepT = currentGlobalVideoTime();
+    const reqId = ++previewReqSeq;
+    startVideoPlayback(activePreviewItem, activeVideoMeta, newQ, keepT, reqId);
+  });
+
+  videoSeekSlider.addEventListener('pointerdown', () => { seekDragging = true; });
+  videoSeekSlider.addEventListener('input', () => {
+    seekDragging = true;
+    videoTimeCur.textContent = fmtDuration(Number(videoSeekSlider.value));
+  });
+  videoSeekSlider.addEventListener('change', () => {
+    seekDragging = false;
+    if (!activePreviewItem || !activeVideoMeta || activeVideoQuality === 'original') return;
+    const targetSec = Number(videoSeekSlider.value);
+    const reqId = ++previewReqSeq;
+    startVideoPlayback(activePreviewItem, activeVideoMeta, activeVideoQuality, targetSec, reqId);
+  });
+
+  function jumpVideoBy(delta) {
+    if (!activePreviewItem || !activeVideoMeta || activeVideoQuality === 'original') return;
+    const dur = activeVideoMeta.duration || 0;
+    const nextT = Math.max(0, Math.min(dur > 2 ? dur - 2 : 0, currentGlobalVideoTime() + delta));
+    const reqId = ++previewReqSeq;
+    startVideoPlayback(activePreviewItem, activeVideoMeta, activeVideoQuality, nextT, reqId);
+  }
+  $('btn-seek-back').addEventListener('click', () => jumpVideoBy(-15));
+  $('btn-seek-fwd').addEventListener('click', () => jumpVideoBy(30));
+
+  window.addEventListener('pagehide', () => {
+    if (activeHlsId || dlgPreview.open) stopRemoteTranscode(true);
+  });
 
   function openPreview(item) {
     if (isDirectMedia(item)) {
@@ -2411,8 +2745,12 @@ dialog::backdrop {
 
   dlgPreview.addEventListener('close', () => {
     dlgPreview.returnValue = '';
-    stopActiveMedia();
+    previewReqSeq++;
+    stopActiveMedia(true);
     previewStage.textContent = '';
+    videoCtrlBar.hidden = true;
+    activePreviewItem = null;
+    activeVideoMeta = null;
     mediaGallery = [];
     mediaGalleryIdx = -1;
   });

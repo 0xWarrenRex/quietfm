@@ -14,16 +14,26 @@ use crate::index::{
     validate_single_name, FileIndex,
 };
 use crate::json::{escape_json_str, json_string, parse_json};
+use crate::transcode::{Quality, Transcoder};
 
 const UI_HTML: &str = include_str!("ui.html");
 const MAX_CONCURRENT_CONNS: usize = 64;
 const MAX_BODY_BYTES: usize = 64 * 1024;
 
-pub fn serve(bind_addr: &str, index: Arc<FileIndex>, quiet: bool) -> Result<(), String> {
+pub fn serve(
+    bind_addr: &str,
+    index: Arc<FileIndex>,
+    transcoder: Arc<Transcoder>,
+    quiet: bool,
+) -> Result<(), String> {
     let listener = TcpListener::bind(bind_addr)
         .map_err(|e| format!("failed to bind {}: {}", bind_addr, e))?;
     if !quiet {
-        eprintln!("quietfm listening on http://{}", bind_addr);
+        eprintln!(
+            "quietfm listening on http://{} (transcode={})",
+            bind_addr,
+            transcoder.engine_name()
+        );
     }
     let active = Arc::new(AtomicUsize::new(0));
 
@@ -37,10 +47,11 @@ pub fn serve(bind_addr: &str, index: Arc<FileIndex>, quiet: bool) -> Result<(), 
             continue;
         }
         let idx = Arc::clone(&index);
+        let tc = Arc::clone(&transcoder);
         let act = Arc::clone(&active);
         act.fetch_add(1, Ordering::Relaxed);
         thread::spawn(move || {
-            let _ = handle_conn(stream, idx);
+            let _ = handle_conn(stream, idx, tc);
             act.fetch_sub(1, Ordering::Relaxed);
         });
     }
@@ -55,7 +66,11 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-fn handle_conn(mut stream: TcpStream, index: Arc<FileIndex>) -> Result<(), ()> {
+fn handle_conn(
+    mut stream: TcpStream,
+    index: Arc<FileIndex>,
+    transcoder: Arc<Transcoder>,
+) -> Result<(), ()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_nodelay(true);
@@ -64,6 +79,16 @@ fn handle_conn(mut stream: TcpStream, index: Arc<FileIndex>) -> Result<(), ()> {
         Ok(r) => r,
         Err(_) => return Ok(()),
     };
+
+    if (req.method == "GET" || req.method == "HEAD") && req.path.starts_with("/api/video/hls/") {
+        handle_video_hls_file(
+            &mut stream,
+            &transcoder,
+            &req.path["/api/video/hls/".len()..],
+            req.method == "HEAD",
+        );
+        return Ok(());
+    }
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => {
@@ -75,11 +100,21 @@ fn handle_conn(mut stream: TcpStream, index: Arc<FileIndex>) -> Result<(), ()> {
                 &[("Cache-Control", "no-cache")],
             );
         }
-        ("GET", "/api/status") => handle_status(&mut stream, &index),
+        ("GET", "/api/status") => handle_status(&mut stream, &index, &transcoder),
         ("GET", "/api/list") => handle_list(&mut stream, &index, &req.query),
         ("GET", "/api/search") => handle_search(&mut stream, &index, &req.query),
         ("GET", "/api/raw") | ("HEAD", "/api/raw") => {
             handle_raw(&mut stream, &index, &req.query, &req.headers, req.method == "HEAD");
+        }
+        ("GET", "/api/video/info") => handle_video_info(&mut stream, &index, &transcoder, &req.query),
+        ("GET", "/api/video/stream") => {
+            handle_video_stream(&mut stream, &index, &transcoder, &req.query);
+        }
+        ("POST", "/api/video/hls/start") => {
+            handle_video_hls_start(&mut stream, &index, &transcoder, &req.body);
+        }
+        ("POST", "/api/video/hls/stop") => {
+            handle_video_hls_stop(&mut stream, &transcoder, &req.body);
         }
         ("POST", "/api/sync") => handle_sync(&mut stream, &index, &req.body),
         ("POST", "/api/mkdir") => handle_mkdir(&mut stream, &index, &req.body),
@@ -91,7 +126,7 @@ fn handle_conn(mut stream: TcpStream, index: Arc<FileIndex>) -> Result<(), ()> {
     Ok(())
 }
 
-fn handle_status(stream: &mut TcpStream, index: &Arc<FileIndex>) {
+fn handle_status(stream: &mut TcpStream, index: &Arc<FileIndex>, transcoder: &Arc<Transcoder>) {
     let syncing = index.syncing.load(Ordering::Relaxed);
     let (
         ready,
@@ -128,12 +163,14 @@ fn handle_status(stream: &mut TcpStream, index: &Arc<FileIndex>) {
     let mut out = String::with_capacity(512);
     let _ = write!(
         out,
-        "{{\"ok\":true,\"ready\":{},\"syncing\":{},\"root\":{},\"multi_disk\":{},\"disk_count\":{},\"indexed_dirs\":{},\"total_files\":{},\"total_dirs\":{},\"total_size\":{},\"root_hash\":{},\"last_sync_unix\":{},\"loaded_from_manifest\":{},\"last_sync\":{{\"mode\":{},\"scope\":{},\"scanned_dirs\":{},\"skipped_dirs\":{},\"changed_dirs\":{},\"elapsed_ms\":{},\"manifest_written\":{},\"finished_unix\":{}}}}}",
+        "{{\"ok\":true,\"ready\":{},\"syncing\":{},\"root\":{},\"multi_disk\":{},\"disk_count\":{},\"transcode\":{},\"transcode_engine\":{},\"indexed_dirs\":{},\"total_files\":{},\"total_dirs\":{},\"total_size\":{},\"root_hash\":{},\"last_sync_unix\":{},\"loaded_from_manifest\":{},\"last_sync\":{{\"mode\":{},\"scope\":{},\"scanned_dirs\":{},\"skipped_dirs\":{},\"changed_dirs\":{},\"elapsed_ms\":{},\"manifest_written\":{},\"finished_unix\":{}}}}}",
         ready,
         syncing,
         json_string(&index.root.to_string_lossy()),
         index.is_multi_disk_container(),
         disk_count,
+        transcoder.can_transcode(),
+        json_string(transcoder.engine_name()),
         dir_count,
         total_files,
         total_dirs,
@@ -601,6 +638,226 @@ fn handle_raw(
             }
             Err(_) => break,
         }
+    }
+}
+
+fn handle_video_info(
+    stream: &mut TcpStream,
+    index: &Arc<FileIndex>,
+    transcoder: &Arc<Transcoder>,
+    query: &HashMap<String, String>,
+) {
+    let raw_path = match query.get("path") {
+        Some(p) => p,
+        None => return write_json_err(stream, 400, "missing path"),
+    };
+    let (rel, abs) = match index.resolve_existing_safe(raw_path) {
+        Ok(x) => x,
+        Err(e) => return write_json_err(stream, 404, &e),
+    };
+    if !abs.is_file() {
+        return write_json_err(stream, 400, "not a file");
+    }
+    let meta = transcoder.probe(&rel, &abs);
+    let default_q = if transcoder.can_transcode() {
+        "1080p"
+    } else {
+        "original"
+    };
+    let mut out = String::with_capacity(384);
+    let _ = write!(
+        out,
+        "{{\"ok\":true,\"transcode\":{},\"can_remux\":{},\"engine\":{},\"default_quality\":{},\"duration\":{:.3},\"bitrate\":{},\"width\":{},\"height\":{},\"video_codec\":{},\"audio_codec\":{},\"pix_fmt\":{}}}",
+        transcoder.can_transcode(),
+        transcoder.can_remux(),
+        json_string(transcoder.engine_name()),
+        json_string(default_q),
+        meta.duration,
+        meta.bitrate,
+        meta.width,
+        meta.height,
+        json_string(&meta.video_codec),
+        json_string(&meta.audio_codec),
+        json_string(&meta.pix_fmt),
+    );
+    write_json(stream, 200, &out);
+}
+
+fn handle_video_stream(
+    stream: &mut TcpStream,
+    index: &Arc<FileIndex>,
+    transcoder: &Arc<Transcoder>,
+    query: &HashMap<String, String>,
+) {
+    let raw_path = match query.get("path") {
+        Some(p) => p,
+        None => return write_json_err(stream, 400, "missing path"),
+    };
+    let q_str = query.get("q").map(|s| s.as_str()).unwrap_or("1080p");
+    let quality = match Quality::parse(q_str) {
+        Some(q) => q,
+        None => return write_json_err(stream, 400, "invalid quality (use 1080p, 720p, 480p, remux)"),
+    };
+    let start_sec: f64 = query
+        .get("t")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    let sid = query.get("sid").map(|s| s.as_str()).unwrap_or("");
+
+    let (rel, abs) = match index.resolve_existing_safe(raw_path) {
+        Ok(x) => x,
+        Err(e) => return write_json_err(stream, 404, &e),
+    };
+    if !abs.is_file() {
+        return write_json_err(stream, 400, "not a file");
+    }
+
+    let (mut child, engine) = match transcoder.spawn_fmp4_stream(&rel, &abs, quality, start_sec, sid)
+    {
+        Ok(x) => x,
+        Err(e) => return write_json_err(stream, 503, &e),
+    };
+    let pid = child.id();
+    let mut stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            transcoder.finish_stream(sid, pid);
+            return write_json_err(stream, 500, "failed to attach ffmpeg stdout");
+        }
+    };
+
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nCache-Control: no-store\r\nX-Transcode-Engine: {}\r\nConnection: close\r\n\r\n",
+        engine
+    );
+    if stream.write_all(hdr.as_bytes()).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        transcoder.finish_stream(sid, pid);
+        return;
+    }
+
+    let mut buf = [0u8; 32768];
+    loop {
+        match stdout.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if stream.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    transcoder.finish_stream(sid, pid);
+}
+
+fn handle_video_hls_start(
+    stream: &mut TcpStream,
+    index: &Arc<FileIndex>,
+    transcoder: &Arc<Transcoder>,
+    body: &[u8],
+) {
+    let body_str = std::str::from_utf8(body).unwrap_or("");
+    let val = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => return write_json_err(stream, 400, &e),
+    };
+    let raw_path = match val.get_str("path") {
+        Some(p) => p,
+        None => return write_json_err(stream, 400, "missing path"),
+    };
+    let q_str = val.get_str("q").unwrap_or("1080p");
+    let quality = match Quality::parse(q_str) {
+        Some(q) => q,
+        None => return write_json_err(stream, 400, "invalid quality"),
+    };
+    let start_sec: f64 = val
+        .get_str("t")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    let sid = val.get_str("sid").unwrap_or("");
+
+    let (rel, abs) = match index.resolve_existing_safe(raw_path) {
+        Ok(x) => x,
+        Err(e) => return write_json_err(stream, 404, &e),
+    };
+    if !abs.is_file() {
+        return write_json_err(stream, 400, "not a file");
+    }
+
+    match transcoder.start_hls(&rel, &abs, quality, start_sec, sid) {
+        Ok((id, engine)) => {
+            let url = format!("/api/video/hls/{}/index.m3u8", id);
+            let out = format!(
+                "{{\"ok\":true,\"id\":{},\"url\":{},\"engine\":{}}}",
+                json_string(&id),
+                json_string(&url),
+                json_string(&engine)
+            );
+            write_json(stream, 200, &out);
+        }
+        Err(e) => write_json_err(stream, 503, &e),
+    }
+}
+
+fn handle_video_hls_stop(
+    stream: &mut TcpStream,
+    transcoder: &Arc<Transcoder>,
+    body: &[u8],
+) {
+    let body_str = std::str::from_utf8(body).unwrap_or("");
+    if let Ok(val) = parse_json(body_str) {
+        if let Some(id) = val.get_str("id") {
+            transcoder.stop_hls_by_id(id);
+        }
+        if let Some(sid) = val.get_str("sid") {
+            transcoder.stop_hls_by_sid(sid);
+            transcoder.kill_stream_by_sid(sid);
+        }
+    }
+    write_json(stream, 200, "{\"ok\":true}");
+}
+
+fn handle_video_hls_file(
+    stream: &mut TcpStream,
+    transcoder: &Arc<Transcoder>,
+    rest: &str,
+    head_only: bool,
+) {
+    let Some((id, filename)) = rest.split_once('/') else {
+        return write_json_err(stream, 404, "invalid hls path");
+    };
+    let Some(file_path) = transcoder.resolve_hls_file(id, filename) else {
+        return write_json_err(stream, 404, "hls segment not found");
+    };
+    let data = match fs::read(&file_path) {
+        Ok(d) => d,
+        Err(_) => return write_json_err(stream, 404, "failed to read hls file"),
+    };
+    let (ctype, cache) = if filename.ends_with(".m3u8") {
+        ("application/vnd.apple.mpegurl", "no-store")
+    } else {
+        ("video/mp2t", "private, max-age=60")
+    };
+    if head_only {
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\nConnection: close\r\n\r\n",
+            ctype,
+            data.len(),
+            cache
+        );
+        let _ = stream.write_all(hdr.as_bytes());
+    } else {
+        write_response(stream, 200, ctype, &data, &[("Cache-Control", cache)]);
     }
 }
 
