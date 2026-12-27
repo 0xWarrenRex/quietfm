@@ -128,6 +128,44 @@ impl FileIndex {
             .map(|f| (f.size, f.mtime_ms))
     }
 
+    pub fn snapshot_videos(&self) -> (String, Vec<(String, u64, i64)>) {
+        let guard = match self.data.read() {
+            Ok(g) => g,
+            Err(_) => return (String::new(), Vec::new()),
+        };
+        let root_hash = guard
+            .dirs
+            .get("")
+            .map(|r| r.tree_hash.clone())
+            .unwrap_or_default();
+        if root_hash.is_empty() {
+            return (String::new(), Vec::new());
+        }
+        let mut videos = Vec::new();
+        for (dir_rel, node) in &guard.dirs {
+            for f in &node.files {
+                if file_kind(&f.name) == "video" {
+                    let is_iso = f
+                        .name
+                        .rsplit('.')
+                        .next()
+                        .map(|e| e.eq_ignore_ascii_case("iso"))
+                        .unwrap_or(false);
+                    if is_iso {
+                        continue;
+                    }
+                    let rel = if dir_rel.is_empty() {
+                        f.name.clone()
+                    } else {
+                        format!("{}/{}", dir_rel, f.name)
+                    };
+                    videos.push((rel, f.size, f.mtime_ms));
+                }
+            }
+        }
+        (root_hash, videos)
+    }
+
     pub fn load_manifest(&self) -> Result<bool, String> {
         if !self.manifest_path.exists() {
             return Ok(false);

@@ -4,13 +4,13 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use crate::index::{
-    dir_display_name, file_kind, move_path_any_fs, parent_rel, sanitize_rel_path,
+    dir_display_name, file_kind, move_path_any_fs, parent_rel, sanitize_rel_path, unix_now,
     validate_single_name, FileIndex,
 };
 use crate::json::{escape_json_str, json_string, parse_json};
@@ -24,6 +24,8 @@ pub fn serve(
     bind_addr: &str,
     index: Arc<FileIndex>,
     transcoder: Arc<Transcoder>,
+    active: Arc<AtomicUsize>,
+    last_activity_unix: Arc<AtomicU64>,
     quiet: bool,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(bind_addr)
@@ -35,7 +37,6 @@ pub fn serve(
             transcoder.engine_name()
         );
     }
-    let active = Arc::new(AtomicUsize::new(0));
 
     for stream in listener.incoming() {
         let stream = match stream {
@@ -49,9 +50,12 @@ pub fn serve(
         let idx = Arc::clone(&index);
         let tc = Arc::clone(&transcoder);
         let act = Arc::clone(&active);
+        let last_act = Arc::clone(&last_activity_unix);
         act.fetch_add(1, Ordering::Relaxed);
+        last_act.store(unix_now(), Ordering::Relaxed);
         thread::spawn(move || {
-            let _ = handle_conn(stream, idx, tc);
+            let _ = handle_conn(stream, idx, tc, &last_act);
+            last_act.store(unix_now(), Ordering::Relaxed);
             act.fetch_sub(1, Ordering::Relaxed);
         });
     }
@@ -70,6 +74,7 @@ fn handle_conn(
     mut stream: TcpStream,
     index: Arc<FileIndex>,
     transcoder: Arc<Transcoder>,
+    last_activity_unix: &AtomicU64,
 ) -> Result<(), ()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
@@ -79,6 +84,7 @@ fn handle_conn(
         Ok(r) => r,
         Err(_) => return Ok(()),
     };
+    last_activity_unix.store(unix_now(), Ordering::Relaxed);
 
     if (req.method == "GET" || req.method == "HEAD") && req.path.starts_with("/api/video/hls/") {
         handle_video_hls_file(
@@ -166,10 +172,11 @@ fn handle_status(stream: &mut TcpStream, index: &Arc<FileIndex>, transcoder: &Ar
     };
 
     let stats = index.last_stats.lock().map(|s| s.clone()).unwrap_or_default();
-    let mut out = String::with_capacity(512);
+    let pregen = transcoder.idle_thumb_stats();
+    let mut out = String::with_capacity(768);
     let _ = write!(
         out,
-        "{{\"ok\":true,\"ready\":{},\"syncing\":{},\"root\":{},\"multi_disk\":{},\"disk_count\":{},\"transcode\":{},\"transcode_engine\":{},\"indexed_dirs\":{},\"total_files\":{},\"total_dirs\":{},\"total_size\":{},\"root_hash\":{},\"last_sync_unix\":{},\"loaded_from_manifest\":{},\"last_sync\":{{\"mode\":{},\"scope\":{},\"scanned_dirs\":{},\"skipped_dirs\":{},\"changed_dirs\":{},\"elapsed_ms\":{},\"manifest_written\":{},\"finished_unix\":{}}}}}",
+        "{{\"ok\":true,\"ready\":{},\"syncing\":{},\"root\":{},\"multi_disk\":{},\"disk_count\":{},\"transcode\":{},\"transcode_engine\":{},\"indexed_dirs\":{},\"total_files\":{},\"total_dirs\":{},\"total_size\":{},\"root_hash\":{},\"last_sync_unix\":{},\"loaded_from_manifest\":{},\"thumb_pregen\":{{\"enabled\":{},\"running\":{},\"completed\":{},\"cap_reached\":{},\"total\":{},\"cached\":{},\"generated\":{},\"failed\":{},\"cache_bytes\":{},\"max_bytes\":{}}},\"last_sync\":{{\"mode\":{},\"scope\":{},\"scanned_dirs\":{},\"skipped_dirs\":{},\"changed_dirs\":{},\"elapsed_ms\":{},\"manifest_written\":{},\"finished_unix\":{}}}}}",
         ready,
         syncing,
         json_string(&index.root.to_string_lossy()),
@@ -184,6 +191,16 @@ fn handle_status(stream: &mut TcpStream, index: &Arc<FileIndex>, transcoder: &Ar
         json_string(&root_hash),
         last_sync_unix,
         loaded_from_manifest,
+        pregen.enabled,
+        pregen.running,
+        pregen.completed,
+        pregen.cap_reached,
+        pregen.total_videos,
+        pregen.cached_videos,
+        pregen.generated_session,
+        pregen.failed_videos,
+        pregen.cache_bytes,
+        pregen.max_bytes,
         json_string(&stats.mode),
         json_string(&stats.scope),
         stats.scanned_dirs,

@@ -2084,19 +2084,35 @@ dialog::backdrop {
 
   async function refreshCacheDialogMeta() {
     const metaEl = $('dlg-cache-meta');
-    metaEl.textContent = '正在统计本设备缓存…';
-    const st = await deviceCache.stats();
+    metaEl.textContent = '正在统计本设备与路由缓存…';
+    const [st, srv] = await Promise.all([
+      deviceCache.stats(),
+      apiGet('/api/status').catch(() => null),
+    ]);
+    const lines = [];
     if (!st.supported) {
-      metaEl.textContent = '当前浏览器模式（如无痕浏览）不支持 IndexedDB 持久缓存。';
-      return;
+      lines.push('本设备浏览器（如无痕模式）不支持 IndexedDB 持久缓存。');
+    } else {
+      lines.push(
+        `【本设备 IndexedDB】封面 ${st.thumbs.toLocaleString()} 张 · 视频信息 ${st.vinfo.toLocaleString()} 条 · 预览帧 ${st.frames.toLocaleString()} 帧`,
+        `预计占用本设备空间：${fmtBytes(st.bytes)}（命中 0 网络请求）`
+      );
+    }
+    const pg = srv && srv.thumb_pregen;
+    if (pg && pg.enabled) {
+      const stateLabel = pg.running
+        ? '闲时预生成中'
+        : pg.completed
+          ? (pg.cap_reached ? '已达容量上限休眠' : '已全部预生成完毕并休眠')
+          : '空闲 30 秒后自动预生成（有访问秒让路）';
+      lines.push(
+        '',
+        `【路由 SSD 闲时预生成】${stateLabel}`,
+        `进度：${(pg.cached || 0).toLocaleString()} / ${(pg.total || 0).toLocaleString()} 视频（路由 SSD 占用 ${fmtBytes(pg.cache_bytes || 0)} / 上限 ${fmtBytes(pg.max_bytes || 0)}）`
+      );
     }
     metaEl.style.whiteSpace = 'pre-line';
-    metaEl.textContent =
-      `已缓存视频封面：${st.thumbs.toLocaleString()} 张（上限 5,000）\n` +
-      `已缓存视频元信息：${st.vinfo.toLocaleString()} 条（上限 5,000）\n` +
-      `已缓存进度预览帧：${st.frames.toLocaleString()} 帧（上限 300）\n` +
-      `预计占用本设备空间：${fmtBytes(st.bytes)}\n` +
-      `命中缓存的条目将直接本地秒开，0 网络请求、不访问路由和硬盘。`;
+    metaEl.textContent = lines.join('\n');
   }
 
   $('btn-cache-top').addEventListener('click', () => {

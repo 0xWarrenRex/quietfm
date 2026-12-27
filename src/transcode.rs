@@ -1,14 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::index::unix_now;
+use crate::index::{unix_now, FileIndex};
 use crate::sha256::Sha256;
 
 const HLS_BASE_DIR: &str = "/tmp/quietfm-hls";
@@ -105,6 +105,20 @@ struct StreamSlot {
     pid: u32,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct IdleThumbStats {
+    pub enabled: bool,
+    pub running: bool,
+    pub completed: bool,
+    pub cap_reached: bool,
+    pub total_videos: u64,
+    pub cached_videos: u64,
+    pub generated_session: u64,
+    pub failed_videos: u64,
+    pub cache_bytes: u64,
+    pub max_bytes: u64,
+}
+
 pub struct Transcoder {
     ffmpeg: Option<PathBuf>,
     ffprobe: Option<PathBuf>,
@@ -117,6 +131,7 @@ pub struct Transcoder {
     thumb_sem: (Mutex<usize>, Condvar),
     hls_sessions: Mutex<HashMap<String, HlsSession>>,
     active_streams: Mutex<HashMap<String, StreamSlot>>,
+    idle_stats: Mutex<IdleThumbStats>,
     seq: AtomicU64,
 }
 
@@ -163,6 +178,7 @@ impl Transcoder {
             thumb_sem: (Mutex::new(0), Condvar::new()),
             hls_sessions: Mutex::new(HashMap::new()),
             active_streams: Mutex::new(HashMap::new()),
+            idle_stats: Mutex::new(IdleThumbStats::default()),
             seq: AtomicU64::new(1),
         });
 
@@ -639,6 +655,219 @@ impl Transcoder {
         }
     }
 
+    pub fn idle_thumb_stats(&self) -> IdleThumbStats {
+        self.idle_stats
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn has_active_playback(&self) -> bool {
+        let has_stream = self
+            .active_streams
+            .lock()
+            .map(|m| !m.is_empty())
+            .unwrap_or(false);
+        let has_hls = self
+            .hls_sessions
+            .lock()
+            .map(|m| !m.is_empty())
+            .unwrap_or(false);
+        has_stream || has_hls
+    }
+
+    pub fn start_idle_pregen_worker(
+        self: &Arc<Self>,
+        index: Arc<FileIndex>,
+        active_conns: Arc<AtomicUsize>,
+        last_activity_unix: Arc<AtomicU64>,
+        idle_secs: u64,
+        max_mb: u64,
+    ) {
+        if self.ffmpeg.is_none() || max_mb == 0 {
+            return;
+        }
+        let max_bytes = max_mb.saturating_mul(1024 * 1024);
+        if let Ok(mut st) = self.idle_stats.lock() {
+            st.enabled = true;
+            st.max_bytes = max_bytes;
+        }
+
+        let tc = Arc::clone(self);
+        thread::spawn(move || {
+            let mut completed_root_hash = String::new();
+            let mut failed_keys: HashSet<String> = HashSet::new();
+            let is_idle_now = || -> bool {
+                if active_conns.load(Ordering::Relaxed) > 0 {
+                    return false;
+                }
+                if index.syncing.load(Ordering::Relaxed) {
+                    return false;
+                }
+                if tc.has_active_playback() {
+                    return false;
+                }
+                let last = last_activity_unix.load(Ordering::Relaxed);
+                unix_now().saturating_sub(last) >= idle_secs
+            };
+
+            // Give startup a brief quiet grace period before first check
+            thread::sleep(Duration::from_secs(5));
+
+            loop {
+                if !is_idle_now() {
+                    if let Ok(mut st) = tc.idle_stats.lock() {
+                        st.running = false;
+                    }
+                    thread::sleep(Duration::from_secs(5));
+                    continue;
+                }
+
+                let (root_hash, videos) = index.snapshot_videos();
+                if root_hash.is_empty() {
+                    thread::sleep(Duration::from_secs(5));
+                    continue;
+                }
+
+                // Already finished pre-generating for this exact Merkle tree; sleep completely (0 disk I/O)
+                if root_hash == completed_root_hash {
+                    if let Ok(mut st) = tc.idle_stats.lock() {
+                        st.running = false;
+                        st.completed = true;
+                    }
+                    thread::sleep(Duration::from_secs(10));
+                    continue;
+                }
+
+                let mut cache_bytes = calc_dir_bytes(&tc.thumb_dir);
+                let total = videos.len() as u64;
+                let mut cached_count: u64 = 0;
+                let mut failed_count: u64 = 0;
+                let mut interrupted = false;
+                let mut cap_reached = false;
+
+                if let Ok(mut st) = tc.idle_stats.lock() {
+                    st.running = true;
+                    st.completed = false;
+                    st.cap_reached = false;
+                    st.total_videos = total;
+                    st.cache_bytes = cache_bytes;
+                }
+
+                for (rel, size, mtime_ms) in &videos {
+                    if !is_idle_now() {
+                        interrupted = true;
+                        break;
+                    }
+
+                    let key = thumb_cache_key(rel, *size, *mtime_ms);
+                    let shard_dir = tc.thumb_dir.join(&key[..2]);
+                    let cache_path = shard_dir.join(format!("{}.jpg", key));
+
+                    if cache_path.is_file() {
+                        cached_count += 1;
+                        continue;
+                    }
+                    if failed_keys.contains(&key) {
+                        failed_count += 1;
+                        continue;
+                    }
+                    if cache_bytes >= max_bytes {
+                        cap_reached = true;
+                        break;
+                    }
+
+                    // Extract single frame gently while still idle
+                    let abs = match index.resolve_existing_safe(rel) {
+                        Ok((_, p)) if p.is_file() => p,
+                        _ => {
+                            failed_keys.insert(key);
+                            failed_count += 1;
+                            continue;
+                        }
+                    };
+
+                    match tc.generate_thumb_for_key(&key, &abs, true) {
+                        Ok(written_len) => {
+                            cached_count += 1;
+                            cache_bytes = cache_bytes.saturating_add(written_len);
+                            if let Ok(mut st) = tc.idle_stats.lock() {
+                                st.cached_videos = cached_count;
+                                st.generated_session += 1;
+                                st.failed_videos = failed_count;
+                                st.cache_bytes = cache_bytes;
+                            }
+                        }
+                        Err(_) => {
+                            failed_keys.insert(key);
+                            failed_count += 1;
+                            if let Ok(mut st) = tc.idle_stats.lock() {
+                                st.failed_videos = failed_count;
+                            }
+                        }
+                    }
+
+                    // Gentle pacing so router stays completely cool and quiet
+                    thread::sleep(Duration::from_millis(150));
+                }
+
+                if let Ok(mut st) = tc.idle_stats.lock() {
+                    st.running = false;
+                    st.total_videos = total;
+                    st.cached_videos = cached_count;
+                    st.failed_videos = failed_count;
+                    st.cache_bytes = cache_bytes;
+                    st.cap_reached = cap_reached;
+                    st.completed = !interrupted;
+                }
+
+                if !interrupted {
+                    completed_root_hash = root_hash;
+                    thread::sleep(Duration::from_secs(10));
+                } else {
+                    // User became active; back off cleanly until idle again
+                    thread::sleep(Duration::from_secs(3));
+                }
+            }
+        });
+    }
+
+    fn generate_thumb_for_key(
+        &self,
+        key: &str,
+        abs_path: &Path,
+        low_threads: bool,
+    ) -> Result<u64, String> {
+        let ff = self
+            .ffmpeg
+            .as_ref()
+            .ok_or_else(|| "ffmpeg not installed".to_string())?;
+        let cache_dir = self.thumb_dir.join(&key[..2]);
+        let cache_path = cache_dir.join(format!("{}.jpg", key));
+
+        let _permit = self.acquire_thumb_permit();
+        if let Ok(m) = fs::metadata(&cache_path) {
+            if m.len() > 0 {
+                return Ok(m.len());
+            }
+        }
+
+        let jpg = match extract_jpeg_frame(ff, abs_path, 12, 220, 7, low_threads) {
+            Ok(b) if b.len() > 256 => b,
+            _ => extract_jpeg_frame(ff, abs_path, 0, 220, 7, low_threads)?,
+        };
+
+        fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+        let tmp = cache_dir.join(format!(
+            "{}.tmp.{}",
+            key,
+            self.seq.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&tmp, &jpg).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &cache_path).map_err(|e| e.to_string())?;
+        Ok(jpg.len() as u64)
+    }
+
     pub fn read_cached_thumb(&self, rel_path: &str, size: u64, mtime_ms: i64) -> Option<Vec<u8>> {
         let key = thumb_cache_key(rel_path, size, mtime_ms);
         let cache_path = self.thumb_dir.join(&key[..2]).join(format!("{}.jpg", key));
@@ -681,9 +910,9 @@ impl Transcoder {
         }
 
         // Grab a frame at 12s to skip black intros; fallback to 0s for short clips
-        let jpg = match extract_jpeg_frame(ff, abs_path, 12, 220, 7) {
+        let jpg = match extract_jpeg_frame(ff, abs_path, 12, 220, 7, false) {
             Ok(b) if b.len() > 256 => b,
-            _ => extract_jpeg_frame(ff, abs_path, 0, 220, 7)?,
+            _ => extract_jpeg_frame(ff, abs_path, 0, 220, 7, false)?,
         };
 
         if fs::create_dir_all(&cache_dir).is_ok() {
@@ -716,9 +945,9 @@ impl Transcoder {
         }
 
         let _permit = self.acquire_thumb_permit();
-        let jpg = match extract_jpeg_frame(ff, abs_path, sec, w, 7) {
+        let jpg = match extract_jpeg_frame(ff, abs_path, sec, w, 7, false) {
             Ok(b) if b.len() > 256 => b,
-            _ if sec > 0 => extract_jpeg_frame(ff, abs_path, sec.saturating_sub(2), w, 7)?,
+            _ if sec > 0 => extract_jpeg_frame(ff, abs_path, sec.saturating_sub(2), w, 7, false)?,
             Err(e) => return Err(e),
             Ok(b) => b,
         };
@@ -787,15 +1016,37 @@ fn thumb_cache_key(rel_path: &str, size: u64, mtime_ms: i64) -> String {
     h.finalize_hex()[..24].to_string()
 }
 
+fn calc_dir_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if let Ok(m) = ent.metadata() {
+            if m.is_dir() {
+                total = total.saturating_add(calc_dir_bytes(&p));
+            } else {
+                total = total.saturating_add(m.len());
+            }
+        }
+    }
+    total
+}
+
 fn extract_jpeg_frame(
     ffmpeg: &Path,
     abs_path: &Path,
     sec: u64,
     width: u32,
     qscale: u8,
+    low_threads: bool,
 ) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if low_threads {
+        cmd.args(["-threads", "1"]);
+    }
     if sec > 0 {
         cmd.args(["-ss", &sec.to_string()]);
     }

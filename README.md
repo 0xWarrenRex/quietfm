@@ -70,6 +70,8 @@ quietfm [--root DIR] [--bind ADDR:PORT] [--manifest FILE] [--quiet|--verbose] [-
 | `--bind` | `0.0.0.0:8090` | HTTP 监听地址与端口 |
 | `--manifest` | `/root/quietfm/manifest.tsv` | Merkle Hash 清单持久化路径 |
 | `--quiet` / `--verbose` | `--quiet` | 静默运行（无冗余访问日志） |
+| `--idle-secs` | `30` | 无连接空闲多少秒后自动启动后台视频封面预生成 |
+| `--thumb-max-mb` | `250` | 路由 SSD 视频封面缓存上限（MB），`0` 或 `--no-idle-thumbs` 关闭 |
 | `--sync-on-start` | 关闭 | 启动时若已有清单则直接加载不查盘；加此参数强制启动增量校验 |
 
 ---
