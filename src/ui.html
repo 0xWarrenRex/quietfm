@@ -876,6 +876,39 @@ dialog::backdrop {
   touch-action: none;
 }
 
+:root[data-hand="left"] .preview-head {
+  flex-direction: row-reverse;
+}
+
+.swipe-back-pill {
+  position: fixed;
+  inset-block-start: 50%;
+  inset-inline-start: 0;
+  z-index: 65;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 14px 8px 10px;
+  border-radius: 0 999px 999px 0;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-inline-start: 0;
+  font-size: 0.84rem;
+  font-weight: 600;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.24);
+  transform: translate3d(-110%, -50%, 0);
+  opacity: 0;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.swipe-back-pill.ready {
+  background: var(--brand);
+  color: #fff;
+  border-color: var(--brand);
+}
+
 .preview-title-wrap {
   min-inline-size: 0;
   flex: 1;
@@ -1644,6 +1677,7 @@ dialog::backdrop {
 </div>
 
 <div id="live-status" class="sr-only" role="status"></div>
+<div id="swipe-back-pill" class="swipe-back-pill" aria-hidden="true">‹ 上一级</div>
 <div id="toast" class="toast" aria-live="polite"></div>
 
 <dialog id="dlg-delete" closedby="any" aria-labelledby="dlg-delete-title">
@@ -1803,6 +1837,7 @@ dialog::backdrop {
   const mobileSort = $('mobile-sort');
   const scopeLocal = $('scope-local');
   const liveStatus = $('live-status');
+  const swipeBackPill = $('swipe-back-pill');
   const toastEl = $('toast');
 
   const actionMenu = $('row-action-menu');
@@ -3237,11 +3272,105 @@ dialog::backdrop {
         applyCurrentSort();
         attachVisibleThumbObserver();
       }
-      if (!silent) history.replaceState(null, '', currentPath ? `#${encodeURIComponent(currentPath)}` : '#');
+      if (!silent) {
+        const nextHash = currentPath ? `#${encodeURIComponent(currentPath)}` : '#';
+        if (location.hash !== nextHash) {
+          history.pushState({ path: currentPath }, '', nextHash);
+        }
+      }
     } catch (e) {
       showToast(`加载失败: ${e.message}`);
     }
   }
+
+  function goParentDir() {
+    if (currentMode === 'search') {
+      searchInput.value = '';
+      kindSelect.value = 'all';
+      loadDir(currentPath, false);
+      return true;
+    }
+    if (!currentPath) return false;
+    const idx = currentPath.lastIndexOf('/');
+    const parent = idx >= 0 ? currentPath.slice(0, idx) : '';
+    loadDir(parent, false);
+    return true;
+  }
+
+  // Mobile left-to-right swipe to return to parent directory
+  let sbActive = false;
+  let sbTriggered = false;
+  let sbStartX = 0;
+  let sbStartY = 0;
+
+  function resetSwipeBackPill() {
+    sbActive = false;
+    sbTriggered = false;
+    swipeBackPill.style.transition = 'transform 0.18s ease, opacity 0.18s ease';
+    swipeBackPill.style.transform = 'translate3d(-110%, -50%, 0)';
+    swipeBackPill.style.opacity = '0';
+    swipeBackPill.classList.remove('ready');
+  }
+
+  document.addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 1) return;
+    if (dlgPreview.open || dlgDelete.open || dlgRename.open || dlgMove.open || dlgMkdir.open || dlgCache.open || isMenuOpen()) return;
+    if (currentMode !== 'search' && !currentPath) return;
+    if (e.target && e.target.closest('input, select, textarea')) return;
+    const t = e.touches[0];
+    // Allow starting from left half (0..180px) so it works smoothly even without hitting iOS 0..20px OS edge
+    if (t.clientX > Math.min(180, window.innerWidth * 0.45)) return;
+    sbActive = true;
+    sbTriggered = false;
+    sbStartX = t.clientX;
+    sbStartY = t.clientY;
+    swipeBackPill.style.transition = 'none';
+  }, { passive: true });
+
+  document.addEventListener('touchmove', (e) => {
+    if (!sbActive || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - sbStartX;
+    const dy = t.clientY - sbStartY;
+    if (dx < 12) return;
+    if (Math.abs(dy) > dx * 0.72) {
+      resetSwipeBackPill();
+      return;
+    }
+    const progress = Math.min(1, dx / 78);
+    const shift = -100 + progress * 100;
+    swipeBackPill.style.transform = `translate3d(${shift.toFixed(1)}%, -50%, 0)`;
+    swipeBackPill.style.opacity = String(Math.min(1, progress * 1.15));
+    sbTriggered = dx >= 72;
+    swipeBackPill.classList.toggle('ready', sbTriggered);
+    swipeBackPill.textContent = sbTriggered
+      ? (currentMode === 'search' ? '‹ 松手退出搜索' : '‹ 松手返回上一级')
+      : (currentMode === 'search' ? '‹ 退出搜索' : '‹ 上一级');
+  }, { passive: true });
+
+  document.addEventListener('touchend', () => {
+    if (!sbActive) return;
+    const fire = sbTriggered;
+    resetSwipeBackPill();
+    if (fire) goParentDir();
+  }, { passive: true });
+
+  document.addEventListener('touchcancel', () => {
+    if (sbActive) resetSwipeBackPill();
+  }, { passive: true });
+
+  window.addEventListener('popstate', (ev) => {
+    if (dlgPreview.open) {
+      dlgPreview.close('cancel');
+      return;
+    }
+    const target = ev.state && typeof ev.state.path === 'string'
+      ? ev.state.path
+      : (location.hash ? decodeURIComponent(location.hash.slice(1)) : '');
+    searchInput.value = '';
+    kindSelect.value = 'all';
+    loadDir(target, true);
+  });
 
   async function runSearch() {
     closeActionMenu(false);
