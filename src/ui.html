@@ -1583,6 +1583,7 @@ dialog::backdrop {
           <input id="scope-local" type="checkbox"> 仅当前目录
         </label>
         <button id="btn-hand-top" type="button" class="btn hand-btn" title="切换左右手操作习惯（本设备长期记忆）" aria-label="切换左右手模式">✋ 右手</button>
+        <button id="btn-cache-top" type="button" class="btn hand-btn" title="查看或清理本设备离线封面与视频信息缓存" aria-label="设备缓存管理">🗄️ 缓存</button>
         <button id="btn-sync-fast" type="button" class="btn" title="仅检查目录变动时间与 Hash，未变动目录跳过不查盘">增量刷新</button>
         <button id="btn-sync-deep" type="button" class="btn m-hide" title="校验各层文件大小 Hash，仅在 Hash 变动时更新清单">深度校验</button>
         <button id="btn-mkdir" type="button" class="btn primary">+ 新建</button>
@@ -1694,6 +1695,17 @@ dialog::backdrop {
   </form>
 </dialog>
 
+<dialog id="dlg-cache" closedby="any" aria-labelledby="dlg-cache-title">
+  <div class="dlg-body">
+    <h1 id="dlg-cache-title">本设备本地缓存（IndexedDB）</h1>
+    <div id="dlg-cache-meta" class="dlg-meta">正在统计缓存占用…</div>
+    <form method="dialog" class="dlg-actions">
+      <button type="button" id="btn-cache-clear" class="btn danger">清空本设备缓存</button>
+      <button type="submit" value="close" class="btn primary" autofocus>关闭</button>
+    </form>
+  </div>
+</dialog>
+
 <dialog id="dlg-preview" closedby="any" aria-labelledby="dlg-preview-title">
   <div id="preview-drag-handle" class="preview-drag-handle" title="按住上下拖动窗口位置（双击居中）" aria-label="拖动调整播放窗口上下位置">
     <span class="drag-pill" aria-hidden="true"></span>
@@ -1802,6 +1814,7 @@ dialog::backdrop {
   const dlgRename = $('dlg-rename');
   const dlgMove = $('dlg-move');
   const dlgMkdir = $('dlg-mkdir');
+  const dlgCache = $('dlg-cache');
   const dlgPreview = $('dlg-preview');
   const previewStage = $('preview-stage');
   const previewFoot = $('preview-foot');
@@ -1895,7 +1908,179 @@ dialog::backdrop {
   applyHandedness();
   applySkipStepUi();
 
-  // Strict viewport-only lazy thumbnail scheduler (aborts off-screen fetches, 0 eager global loading)
+  // Persistent device-side IndexedDB cache (thumbs + video metadata + seek frames, with LRU limits)
+  const deviceCache = (() => {
+    const DB_NAME = 'quietfm_cache_v1';
+    const DB_VER = 1;
+    const LIMITS = { thumbs: 5000, vinfo: 5000, frames: 300 };
+    const writeCounts = { thumbs: 0, vinfo: 0, frames: 0 };
+    let dbPromise = null;
+
+    function openDb() {
+      if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+      if (dbPromise) return dbPromise;
+      dbPromise = new Promise((resolve) => {
+        try {
+          const req = indexedDB.open(DB_NAME, DB_VER);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            for (const name of ['thumbs', 'vinfo', 'frames']) {
+              if (!db.objectStoreNames.contains(name)) {
+                const st = db.createObjectStore(name, { keyPath: 'k' });
+                st.createIndex('ts', 'ts', { unique: false });
+              }
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+      return dbPromise;
+    }
+
+    async function get(storeName, key) {
+      const db = await openDb();
+      if (!db) return null;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(storeName, 'readonly');
+          const req = tx.objectStore(storeName).get(key);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+    }
+
+    async function trimStore(storeName) {
+      const limit = LIMITS[storeName] || 1000;
+      const db = await openDb();
+      if (!db) return;
+      try {
+        const tx = db.transaction(storeName, 'readwrite');
+        const st = tx.objectStore(storeName);
+        const cntReq = st.count();
+        cntReq.onsuccess = () => {
+          let toDelete = (cntReq.result || 0) - limit;
+          if (toDelete <= 0) return;
+          const idx = st.index('ts');
+          const curReq = idx.openKeyCursor(null, 'next');
+          curReq.onsuccess = () => {
+            const cur = curReq.result;
+            if (!cur || toDelete <= 0) return;
+            st.delete(cur.primaryKey);
+            toDelete--;
+            cur.continue();
+          };
+        };
+      } catch {}
+    }
+
+    async function put(storeName, record) {
+      const db = await openDb();
+      if (!db) return;
+      try {
+        await new Promise((resolve) => {
+          const tx = db.transaction(storeName, 'readwrite');
+          tx.objectStore(storeName).put(record);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        });
+        writeCounts[storeName] = (writeCounts[storeName] || 0) + 1;
+        if (writeCounts[storeName] % 40 === 0) {
+          trimStore(storeName);
+        }
+      } catch {}
+    }
+
+    async function stats() {
+      const db = await openDb();
+      if (!db) return { supported: false, thumbs: 0, vinfo: 0, frames: 0, bytes: 0 };
+      const res = { supported: true, thumbs: 0, vinfo: 0, frames: 0, bytes: 0 };
+      for (const name of ['thumbs', 'vinfo', 'frames']) {
+        await new Promise((resolve) => {
+          try {
+            const tx = db.transaction(name, 'readonly');
+            const st = tx.objectStore(name);
+            const curReq = st.openCursor();
+            curReq.onsuccess = () => {
+              const cur = curReq.result;
+              if (!cur) return resolve();
+              res[name]++;
+              const v = cur.value;
+              if (v && typeof v.bytes === 'number') res.bytes += v.bytes;
+              else if (v && v.buf && v.buf.byteLength) res.bytes += v.buf.byteLength;
+              else res.bytes += 256;
+              cur.continue();
+            };
+            curReq.onerror = () => resolve();
+          } catch {
+            resolve();
+          }
+        });
+      }
+      return res;
+    }
+
+    async function clearAll() {
+      const db = await openDb();
+      if (!db) return;
+      for (const name of ['thumbs', 'vinfo', 'frames']) {
+        await new Promise((resolve) => {
+          try {
+            const tx = db.transaction(name, 'readwrite');
+            tx.objectStore(name).clear();
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+          } catch {
+            resolve();
+          }
+        });
+      }
+    }
+
+    return { get, put, stats, clearAll };
+  })();
+
+  const serverCaps = { ready: false, transcode: false, can_remux: false, engine: 'none' };
+
+  async function refreshCacheDialogMeta() {
+    const metaEl = $('dlg-cache-meta');
+    metaEl.textContent = '正在统计本设备缓存…';
+    const st = await deviceCache.stats();
+    if (!st.supported) {
+      metaEl.textContent = '当前浏览器模式（如无痕浏览）不支持 IndexedDB 持久缓存。';
+      return;
+    }
+    metaEl.style.whiteSpace = 'pre-line';
+    metaEl.textContent =
+      `已缓存视频封面：${st.thumbs.toLocaleString()} 张（上限 5,000）\n` +
+      `已缓存视频元信息：${st.vinfo.toLocaleString()} 条（上限 5,000）\n` +
+      `已缓存进度预览帧：${st.frames.toLocaleString()} 帧（上限 300）\n` +
+      `预计占用本设备空间：${fmtBytes(st.bytes)}\n` +
+      `命中缓存的条目将直接本地秒开，0 网络请求、不访问路由和硬盘。`;
+  }
+
+  $('btn-cache-top').addEventListener('click', () => {
+    dlgCache.showModal();
+    refreshCacheDialogMeta();
+  });
+  $('btn-cache-clear').addEventListener('click', async () => {
+    await deviceCache.clearAll();
+    for (const u of seekFrameCache.values()) {
+      if (typeof u === 'string' && u.startsWith('blob:')) {
+        try { URL.revokeObjectURL(u); } catch {}
+      }
+    }
+    seekFrameCache.clear();
+    await refreshCacheDialogMeta();
+    showToast('已清空本设备本地缓存');
+  });
+
+  // Strict viewport-only lazy thumbnail scheduler (IndexedDB first -> 0 network on hit; aborts off-screen fetches)
   const tableWrapper = table.closest('.table-wrapper');
   let thumbObserver = null;
   const visibleThumbs = new Set();
@@ -1935,6 +2120,62 @@ dialog::backdrop {
     return r.bottom >= -30 && r.top <= window.innerHeight + 30;
   }
 
+  function applyThumbBuffer(targetImg, buf) {
+    if (!targetImg.isConnected) return;
+    const objUrl = URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' }));
+    thumbBlobUrls.push(objUrl);
+    targetImg.dataset.thumbState = 'done';
+    targetImg.src = objUrl;
+    targetImg.classList.add('loaded');
+    visibleThumbs.delete(targetImg);
+    if (thumbObserver) thumbObserver.unobserve(targetImg);
+  }
+
+  function startNetworkThumbFetch(targetImg) {
+    const url = targetImg.dataset.thumbSrc;
+    const key = targetImg.dataset.thumbKey || '';
+    if (!url || !targetImg.isConnected || !isThumbViewportRect(targetImg)) {
+      if (targetImg.dataset.thumbState === 'checking') targetImg.dataset.thumbState = '';
+      visibleThumbs.delete(targetImg);
+      return;
+    }
+    const ctrl = new AbortController();
+    targetImg.dataset.thumbState = 'loading';
+    inflightThumbs.set(targetImg, ctrl);
+    fetch(url, { cache: 'force-cache', signal: ctrl.signal })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.arrayBuffer();
+      })
+      .then((buf) => {
+        if (key && buf && buf.byteLength > 256) {
+          deviceCache.put('thumbs', { k: key, buf, bytes: buf.byteLength, ts: Date.now() });
+        }
+        applyThumbBuffer(targetImg, buf);
+      })
+      .catch((err) => {
+        if (err && err.name === 'AbortError') {
+          if (targetImg.dataset.thumbState === 'loading') targetImg.dataset.thumbState = '';
+          return;
+        }
+        targetImg.dataset.thumbState = 'err';
+        visibleThumbs.delete(targetImg);
+        if (thumbObserver) thumbObserver.unobserve(targetImg);
+        const box = targetImg.closest('.vthumb-box');
+        if (box) {
+          box.replaceChildren();
+          box.classList.add('fallback');
+          box.textContent = '🎬';
+        }
+      })
+      .finally(() => {
+        if (inflightThumbs.get(targetImg) === ctrl) {
+          inflightThumbs.delete(targetImg);
+        }
+        if (visibleThumbs.size > 0) pumpThumbQueue();
+      });
+  }
+
   function pumpThumbQueue() {
     if (dlgPreview.open) return;
     for (const img of [...visibleThumbs]) {
@@ -1953,60 +2194,35 @@ dialog::backdrop {
       }
     }
 
+    // 1. Resolve local IndexedDB hits immediately (0 network, unlimited local concurrency)
+    for (const img of [...visibleThumbs]) {
+      if (img.dataset.thumbState) continue;
+      const key = img.dataset.thumbKey || '';
+      if (!key) continue;
+      img.dataset.thumbState = 'checking';
+      deviceCache.get('thumbs', key).then((rec) => {
+        if (rec && rec.buf && rec.buf.byteLength > 256) {
+          applyThumbBuffer(img, rec.buf);
+          return;
+        }
+        img.dataset.thumbState = 'miss';
+        if (visibleThumbs.has(img) && !dlgPreview.open && inflightThumbs.size < MAX_THUMB_FETCH) {
+          startNetworkThumbFetch(img);
+        }
+      });
+    }
+
+    // 2. Pump cache-missed visible items over network (max 2 concurrent)
     while (inflightThumbs.size < MAX_THUMB_FETCH) {
       let nextImg = null;
       for (const img of visibleThumbs) {
-        if (!inflightThumbs.has(img) && !img.dataset.thumbState) {
+        if (!inflightThumbs.has(img) && img.dataset.thumbState === 'miss') {
           nextImg = img;
           break;
         }
       }
       if (!nextImg) break;
-      const url = nextImg.dataset.thumbSrc;
-      if (!url) {
-        visibleThumbs.delete(nextImg);
-        continue;
-      }
-      const ctrl = new AbortController();
-      nextImg.dataset.thumbState = 'loading';
-      inflightThumbs.set(nextImg, ctrl);
-      const targetImg = nextImg;
-      fetch(url, { cache: 'force-cache', signal: ctrl.signal })
-        .then((res) => {
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          return res.blob();
-        })
-        .then((blob) => {
-          if (!targetImg.isConnected) return;
-          const objUrl = URL.createObjectURL(blob);
-          thumbBlobUrls.push(objUrl);
-          targetImg.dataset.thumbState = 'done';
-          targetImg.src = objUrl;
-          targetImg.classList.add('loaded');
-          visibleThumbs.delete(targetImg);
-          if (thumbObserver) thumbObserver.unobserve(targetImg);
-        })
-        .catch((err) => {
-          if (err && err.name === 'AbortError') {
-            if (targetImg.dataset.thumbState === 'loading') targetImg.dataset.thumbState = '';
-            return;
-          }
-          targetImg.dataset.thumbState = 'err';
-          visibleThumbs.delete(targetImg);
-          if (thumbObserver) thumbObserver.unobserve(targetImg);
-          const box = targetImg.closest('.vthumb-box');
-          if (box) {
-            box.replaceChildren();
-            box.classList.add('fallback');
-            box.textContent = '🎬';
-          }
-        })
-        .finally(() => {
-          if (inflightThumbs.get(targetImg) === ctrl) {
-            inflightThumbs.delete(targetImg);
-          }
-          if (visibleThumbs.size > 0) pumpThumbQueue();
-        });
+      startNetworkThumbFetch(nextImg);
     }
   }
 
@@ -2090,28 +2306,61 @@ dialog::backdrop {
 
     const bucket = dur > 1800 ? 5 : dur > 300 ? 3 : 1;
     const qSec = Math.floor(clamped / bucket) * bucket;
-    const key = `${activePreviewItem.path}|${qSec}`;
+    const key = `${activePreviewItem.path}|${activePreviewItem.size || 0}|${activePreviewItem.mtime_ms || 0}|${qSec}`;
     if (key === lastSeekBucketKey) return;
     lastSeekBucketKey = key;
 
-    const url = `/api/video/frame?path=${encodeURIComponent(activePreviewItem.path)}&t=${qSec}&w=240`;
     if (seekFrameCache.has(key)) {
       seekPreviewImg.src = seekFrameCache.get(key);
       return;
     }
+
     const mySeq = ++seekPreviewReqSeq;
-    clearTimeout(seekPreviewTimer);
-    seekPreviewTimer = setTimeout(() => {
-      const loader = new Image();
-      loader.onload = () => {
-        if (seekFrameCache.size > 48) seekFrameCache.clear();
-        seekFrameCache.set(key, url);
-        if (mySeq === seekPreviewReqSeq && !seekPreviewPop.hidden) {
-          seekPreviewImg.src = url;
+    const url = `/api/video/frame?path=${encodeURIComponent(activePreviewItem.path)}&t=${qSec}&w=240`;
+
+    deviceCache.get('frames', key).then((rec) => {
+      if (mySeq !== seekPreviewReqSeq || seekPreviewPop.hidden) return;
+      if (rec && rec.buf && rec.buf.byteLength > 256) {
+        const objUrl = URL.createObjectURL(new Blob([rec.buf], { type: 'image/jpeg' }));
+        if (seekFrameCache.size > 48) {
+          for (const u of seekFrameCache.values()) {
+            if (typeof u === 'string' && u.startsWith('blob:')) {
+              try { URL.revokeObjectURL(u); } catch {}
+            }
+          }
+          seekFrameCache.clear();
         }
-      };
-      loader.src = url;
-    }, 150);
+        seekFrameCache.set(key, objUrl);
+        seekPreviewImg.src = objUrl;
+        return;
+      }
+      clearTimeout(seekPreviewTimer);
+      seekPreviewTimer = setTimeout(() => {
+        fetch(url, { cache: 'force-cache' })
+          .then((r) => {
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            return r.arrayBuffer();
+          })
+          .then((buf) => {
+            if (!buf || buf.byteLength <= 256) return;
+            deviceCache.put('frames', { k: key, buf, bytes: buf.byteLength, ts: Date.now() });
+            const objUrl = URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' }));
+            if (seekFrameCache.size > 48) {
+              for (const u of seekFrameCache.values()) {
+                if (typeof u === 'string' && u.startsWith('blob:')) {
+                  try { URL.revokeObjectURL(u); } catch {}
+                }
+              }
+              seekFrameCache.clear();
+            }
+            seekFrameCache.set(key, objUrl);
+            if (mySeq === seekPreviewReqSeq && !seekPreviewPop.hidden) {
+              seekPreviewImg.src = objUrl;
+            }
+          })
+          .catch(() => {});
+      }, 150);
+    });
   }
 
   // Draggable vertical repositioning of preview dialog
@@ -2689,6 +2938,7 @@ dialog::backdrop {
       const img = document.createElement('img');
       img.alt = '';
       img.decoding = 'async';
+      img.dataset.thumbKey = `${item.path}|${item.size || 0}|${item.mtime_ms || 0}`;
       img.dataset.thumbSrc = `/api/video/thumb?path=${encodeURIComponent(item.path)}&m=${item.mtime_ms || 0}`;
       const playDot = document.createElement('span');
       playDot.className = 'vthumb-play';
@@ -2838,6 +3088,10 @@ dialog::backdrop {
   async function refreshStatus() {
     try {
       const st = await apiGet('/api/status');
+      serverCaps.ready = true;
+      serverCaps.transcode = !!st.transcode;
+      serverCaps.can_remux = !!(st.transcode || (st.transcode_engine && st.transcode_engine !== 'none'));
+      serverCaps.engine = st.transcode_engine || 'none';
       if (st.syncing) {
         statusPill.textContent = '静默建索引中…';
         statusPill.className = 'pill syncing';
@@ -3439,10 +3693,54 @@ dialog::backdrop {
       previewStage.appendChild(loading);
 
       let meta = null;
-      try {
-        meta = await apiGet(`/api/video/info?path=${encodeURIComponent(item.path)}`);
-      } catch {
-        meta = { transcode: false, can_remux: false, engine: 'none', is_4k: false, default_mode: 'direct', default_quality: 'original', duration: 0, width: 0, height: 0, video_codec: '' };
+      const vinfoKey = `${item.path}|${item.size || 0}|${item.mtime_ms || 0}`;
+      if (serverCaps.ready) {
+        const cachedInfo = await deviceCache.get('vinfo', vinfoKey);
+        if (cachedInfo && cachedInfo.data && cachedInfo.data.width > 0) {
+          const d = cachedInfo.data;
+          const is4k = !!d.is_4k;
+          const defMode = is4k && serverCaps.transcode ? 'hw' : 'direct';
+          meta = {
+            ok: true,
+            transcode: serverCaps.transcode,
+            can_remux: serverCaps.can_remux,
+            engine: serverCaps.engine,
+            is_4k: is4k,
+            default_mode: defMode,
+            default_quality: defMode === 'hw' ? '1080p' : 'original',
+            duration: d.duration || 0,
+            bitrate: d.bitrate || 0,
+            width: d.width || 0,
+            height: d.height || 0,
+            video_codec: d.video_codec || '',
+            audio_codec: d.audio_codec || '',
+            pix_fmt: d.pix_fmt || '',
+          };
+        }
+      }
+      if (!meta) {
+        try {
+          meta = await apiGet(`/api/video/info?path=${encodeURIComponent(item.path)}`);
+          if (meta && meta.width > 0) {
+            deviceCache.put('vinfo', {
+              k: vinfoKey,
+              bytes: 256,
+              ts: Date.now(),
+              data: {
+                duration: meta.duration || 0,
+                bitrate: meta.bitrate || 0,
+                width: meta.width || 0,
+                height: meta.height || 0,
+                video_codec: meta.video_codec || '',
+                audio_codec: meta.audio_codec || '',
+                pix_fmt: meta.pix_fmt || '',
+                is_4k: !!meta.is_4k,
+              },
+            });
+          }
+        } catch {
+          meta = { transcode: false, can_remux: false, engine: 'none', is_4k: false, default_mode: 'direct', default_quality: 'original', duration: 0, width: 0, height: 0, video_codec: '' };
+        }
       }
       if (reqId !== previewReqSeq || !dlgPreview.open) return;
 
