@@ -1057,9 +1057,36 @@ dialog#dlg-preview.image-fullscreen {
   border: 0;
   border-radius: 0;
   background: #000;
-  transform: none !important;
   box-shadow: none;
   overflow: hidden;
+  transform-origin: 50% 100%;
+}
+
+dialog#dlg-preview.image-fullscreen::backdrop {
+  background: rgb(0 0 0 / var(--img-backdrop-alpha, 0.96));
+  transition: background-color 0.22s ease;
+}
+
+dialog#dlg-preview.image-fullscreen.img-swiping,
+dialog#dlg-preview.image-fullscreen.img-dismissing {
+  will-change: transform, opacity;
+}
+
+dialog#dlg-preview.image-fullscreen.img-swiping::backdrop {
+  transition: none;
+}
+
+dialog#dlg-preview.image-fullscreen.img-dismissing::backdrop {
+  background: rgb(0 0 0 / 0);
+  transition: background-color 0.22s ease;
+}
+
+dialog#dlg-preview.image-fullscreen.img-swiping .float-close-btn,
+dialog#dlg-preview.image-fullscreen.img-swiping .preview-foot,
+dialog#dlg-preview.image-fullscreen.img-dismissing .float-close-btn,
+dialog#dlg-preview.image-fullscreen.img-dismissing .preview-foot {
+  opacity: 0 !important;
+  pointer-events: none;
 }
 
 dialog#dlg-preview.image-fullscreen .preview-drag-handle,
@@ -4279,6 +4306,7 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
       const defaultMode = meta.default_mode === 'hw' && meta.transcode ? 'hw' : 'direct';
       await startVideoPlayback(item, meta, defaultMode, '1080p', 0, reqId);
     } else if (kind === 'image') {
+      resetImgSwipeVisuals(true);
       previewStage.classList.add('media-dark');
       dlgPreview.classList.add('image-fullscreen');
       btnImgCloseFloat.hidden = false;
@@ -4636,68 +4664,156 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
   });
 
   // Mobile swipe gestures inside preview:
-  // - Image scroll mode (or left-edge swipe in single-image mode): swipe left->right closes image viewer without leaving directory
+  // - Image viewer (scroll mode or left-edge swipe in single-image mode):
+  //   swipe left->right interactively shrinks the viewer downward from the top until it disappears
   // - Single-image mode (center swipe): swipe left/right switches prev/next image
   let touchStartX = 0;
   let touchStartY = 0;
+  let touchStartTime = 0;
   let imgCloseSwipeActive = false;
-  let imgCloseSwipeReady = false;
+  let imgSwipeLocked = false;
+  let imgLastDx = 0;
+  let imgDismissAnimating = false;
+  let imgDismissTimer = null;
+  let imgSnapBackTimer = null;
+  const reducedMotionMq = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
 
-  function resetPreviewSwipePill() {
+  function resetImgSwipeVisuals(immediate) {
+    clearTimeout(imgDismissTimer);
+    clearTimeout(imgSnapBackTimer);
+    imgDismissTimer = null;
+    imgSnapBackTimer = null;
     imgCloseSwipeActive = false;
-    imgCloseSwipeReady = false;
-    previewSwipePill.style.transition = 'transform 0.18s ease, opacity 0.18s ease';
+    imgSwipeLocked = false;
+    imgLastDx = 0;
+    imgDismissAnimating = false;
+    if (immediate) {
+      dlgPreview.classList.remove('img-swiping', 'img-dismissing');
+      dlgPreview.style.transition = '';
+      dlgPreview.style.transform = '';
+      dlgPreview.style.borderRadius = '';
+      dlgPreview.style.opacity = '';
+      dlgPreview.style.removeProperty('--img-backdrop-alpha');
+    }
+    previewSwipePill.style.transition = 'none';
     previewSwipePill.style.transform = 'translate3d(-110%, -50%, 0)';
     previewSwipePill.style.opacity = '0';
     previewSwipePill.classList.remove('ready');
   }
 
+  function snapBackImgSwipe() {
+    imgCloseSwipeActive = false;
+    imgSwipeLocked = false;
+    imgLastDx = 0;
+    if (!dlgPreview.classList.contains('img-swiping')) return;
+    const reduced = !!(reducedMotionMq && reducedMotionMq.matches);
+    if (reduced) {
+      resetImgSwipeVisuals(true);
+      return;
+    }
+    dlgPreview.style.transition = 'transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease, border-radius 0.24s ease';
+    dlgPreview.style.transform = 'translate3d(0, 0, 0) scale(1)';
+    dlgPreview.style.borderRadius = '0px';
+    dlgPreview.style.opacity = '1';
+    dlgPreview.style.setProperty('--img-backdrop-alpha', '0.96');
+    clearTimeout(imgSnapBackTimer);
+    imgSnapBackTimer = setTimeout(() => {
+      if (!imgCloseSwipeActive && !imgDismissAnimating) {
+        resetImgSwipeVisuals(true);
+      }
+    }, 250);
+  }
+
+  function commitImgSwipeDismiss() {
+    imgCloseSwipeActive = false;
+    imgSwipeLocked = false;
+    imgDismissAnimating = true;
+    const reduced = !!(reducedMotionMq && reducedMotionMq.matches);
+    if (reduced) {
+      dlgPreview.close('close');
+      return;
+    }
+    dlgPreview.classList.add('img-dismissing');
+    dlgPreview.style.transition = 'transform 0.24s cubic-bezier(0.32, 0.72, 0, 1), opacity 0.22s ease, border-radius 0.24s ease';
+    dlgPreview.style.transform = 'translate3d(0, 34vh, 0) scale(0.08)';
+    dlgPreview.style.borderRadius = '32px';
+    dlgPreview.style.opacity = '0';
+    dlgPreview.style.setProperty('--img-backdrop-alpha', '0');
+    clearTimeout(imgDismissTimer);
+    imgDismissTimer = setTimeout(() => {
+      imgDismissTimer = null;
+      if (dlgPreview.open) dlgPreview.close('close');
+    }, 235);
+  }
+
   previewStage.addEventListener('touchstart', (e) => {
-    if (e.touches.length !== 1) return;
+    if (imgDismissAnimating || e.touches.length !== 1) return;
     const t = e.touches[0];
     touchStartX = t.clientX;
     touchStartY = t.clientY;
+    touchStartTime = performance.now();
+    imgSwipeLocked = false;
+    imgLastDx = 0;
     const isImageView = !!(activePreviewItem && activePreviewItem.kind === 'image');
     const isScrollImg = previewStage.classList.contains('img-scroll-mode');
     const isZoomedImg = !!previewStage.querySelector('img.zoomed');
     if (isImageView && !isZoomedImg && (isScrollImg || touchStartX <= 96)) {
+      clearTimeout(imgSnapBackTimer);
       imgCloseSwipeActive = true;
-      imgCloseSwipeReady = false;
-      previewSwipePill.style.transition = 'none';
     } else {
       imgCloseSwipeActive = false;
-      imgCloseSwipeReady = false;
     }
   }, { passive: true });
 
   previewStage.addEventListener('touchmove', (e) => {
-    if (!imgCloseSwipeActive || e.touches.length !== 1) return;
+    if (!imgCloseSwipeActive || imgDismissAnimating || e.touches.length !== 1) return;
     const t = e.touches[0];
     const dx = t.clientX - touchStartX;
     const dy = t.clientY - touchStartY;
-    if (dx < 14) return;
-    if (Math.abs(dy) > dx * 0.68) {
-      resetPreviewSwipePill();
-      return;
-    }
-    const progress = Math.min(1, dx / 78);
-    const shift = -100 + progress * 100;
-    previewSwipePill.style.transform = `translate3d(${shift.toFixed(1)}%, -50%, 0)`;
-    previewSwipePill.style.opacity = String(Math.min(1, progress * 1.15));
-    imgCloseSwipeReady = dx >= 72;
-    previewSwipePill.classList.toggle('ready', imgCloseSwipeReady);
-    previewSwipePill.textContent = imgCloseSwipeReady ? '‹ 松手关闭图片' : '‹ 关闭图片';
-  }, { passive: true });
-
-  previewStage.addEventListener('touchend', (e) => {
-    if (imgCloseSwipeActive) {
-      const shouldClose = imgCloseSwipeReady;
-      resetPreviewSwipePill();
-      if (shouldClose) {
-        dlgPreview.close('close');
+    if (!imgSwipeLocked) {
+      if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+      if (dx > 10 && dx > Math.abs(dy) * 1.25) {
+        imgSwipeLocked = true;
+        dlgPreview.classList.add('img-swiping');
+        dlgPreview.style.transition = 'none';
+      } else {
+        imgCloseSwipeActive = false;
         return;
       }
     }
+    if (e.cancelable) e.preventDefault();
+    const clampedDx = Math.max(0, dx);
+    imgLastDx = clampedDx;
+    const maxDrag = Math.min(Math.max(window.innerWidth * 0.72, 220), 340);
+    const p = Math.min(1, clampedDx / maxDrag);
+    const reduced = !!(reducedMotionMq && reducedMotionMq.matches);
+    if (reduced) {
+      dlgPreview.style.opacity = Math.max(0.25, 1 - p * 0.75).toFixed(3);
+      dlgPreview.style.setProperty('--img-backdrop-alpha', Math.max(0, 0.96 * (1 - p)).toFixed(3));
+    } else {
+      const scale = 1 - p * 0.62;
+      const dropVh = p * 18;
+      const radius = Math.round(p * 28);
+      dlgPreview.style.transform = `translate3d(0, ${dropVh.toFixed(2)}vh, 0) scale(${scale.toFixed(4)})`;
+      dlgPreview.style.borderRadius = `${radius}px`;
+      dlgPreview.style.opacity = Math.max(0.18, 1 - p * 0.82).toFixed(3);
+      dlgPreview.style.setProperty('--img-backdrop-alpha', Math.max(0, 0.96 * (1 - p * 1.05)).toFixed(3));
+    }
+  }, { passive: false });
+
+  previewStage.addEventListener('touchend', (e) => {
+    if (imgDismissAnimating) return;
+    if (imgSwipeLocked) {
+      const elapsed = Math.max(1, performance.now() - touchStartTime);
+      const vx = imgLastDx / elapsed;
+      if (imgLastDx >= 84 || (imgLastDx >= 42 && vx >= 0.42)) {
+        commitImgSwipeDismiss();
+      } else {
+        snapBackImgSwipe();
+      }
+      return;
+    }
+    imgCloseSwipeActive = false;
     if (mediaGallery.length <= 1 || !e.changedTouches.length) return;
     if (previewStage.classList.contains('img-scroll-mode') || previewStage.querySelector('img.zoomed') || previewStage.querySelector('video')) return;
     const dx = e.changedTouches[0].clientX - touchStartX;
@@ -4708,12 +4824,13 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
   }, { passive: true });
 
   previewStage.addEventListener('touchcancel', () => {
-    if (imgCloseSwipeActive) resetPreviewSwipePill();
+    if (imgSwipeLocked) snapBackImgSwipe();
+    else imgCloseSwipeActive = false;
   }, { passive: true });
 
   dlgPreview.addEventListener('close', () => {
     dlgPreview.returnValue = '';
-    resetPreviewSwipePill();
+    resetImgSwipeVisuals(true);
     exitImageFullscreenUi();
     previewReqSeq++;
     stopActiveMedia(true);
