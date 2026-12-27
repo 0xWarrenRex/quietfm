@@ -30,6 +30,8 @@ pub fn serve(
 ) -> Result<(), String> {
     let listener = TcpListener::bind(bind_addr)
         .map_err(|e| format!("failed to bind {}: {}", bind_addr, e))?;
+    let started_unix = unix_now();
+    let bind_shared = Arc::new(bind_addr.to_string());
     if !quiet {
         eprintln!(
             "quietfm listening on http://{} (transcode={})",
@@ -51,10 +53,11 @@ pub fn serve(
         let tc = Arc::clone(&transcoder);
         let act = Arc::clone(&active);
         let last_act = Arc::clone(&last_activity_unix);
+        let bind_ref = Arc::clone(&bind_shared);
         act.fetch_add(1, Ordering::Relaxed);
         last_act.store(unix_now(), Ordering::Relaxed);
         thread::spawn(move || {
-            let _ = handle_conn(stream, idx, tc, &last_act);
+            let _ = handle_conn(stream, idx, tc, &act, &last_act, &bind_ref, started_unix);
             last_act.store(unix_now(), Ordering::Relaxed);
             act.fetch_sub(1, Ordering::Relaxed);
         });
@@ -74,7 +77,10 @@ fn handle_conn(
     mut stream: TcpStream,
     index: Arc<FileIndex>,
     transcoder: Arc<Transcoder>,
+    active_conns: &AtomicUsize,
     last_activity_unix: &AtomicU64,
+    bind_addr: &str,
+    started_unix: u64,
 ) -> Result<(), ()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
@@ -106,7 +112,14 @@ fn handle_conn(
                 &[("Cache-Control", "no-cache")],
             );
         }
-        ("GET", "/api/status") => handle_status(&mut stream, &index, &transcoder),
+        ("GET", "/api/status") => handle_status(
+            &mut stream,
+            &index,
+            &transcoder,
+            active_conns,
+            bind_addr,
+            started_unix,
+        ),
         ("GET", "/api/list") => handle_list(&mut stream, &index, &req.query),
         ("GET", "/api/search") => handle_search(&mut stream, &index, &req.query),
         ("GET", "/api/raw") | ("HEAD", "/api/raw") => {
@@ -138,7 +151,149 @@ fn handle_conn(
     Ok(())
 }
 
-fn handle_status(stream: &mut TcpStream, index: &Arc<FileIndex>, transcoder: &Arc<Transcoder>) {
+struct MountStat {
+    mount: String,
+    total_bytes: u64,
+    used_bytes: u64,
+    avail_bytes: u64,
+    used_pct: u32,
+}
+
+fn read_process_rss_kb() -> u64 {
+    let Ok(txt) = fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            if let Some(num) = rest.split_whitespace().next() {
+                if let Ok(v) = num.parse::<u64>() {
+                    return v;
+                }
+            }
+        }
+    }
+    0
+}
+
+fn read_sys_mem_kb() -> (u64, u64) {
+    let Ok(txt) = fs::read_to_string("/proc/meminfo") else {
+        return (0, 0);
+    };
+    let mut total = 0u64;
+    let mut avail = 0u64;
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            if let Some(n) = rest.split_whitespace().next().and_then(|s| s.parse().ok()) {
+                total = n;
+            }
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            if let Some(n) = rest.split_whitespace().next().and_then(|s| s.parse().ok()) {
+                avail = n;
+            }
+        }
+    }
+    (total, avail)
+}
+
+fn read_sys_uptime_secs() -> u64 {
+    let Ok(txt) = fs::read_to_string("/proc/uptime") else {
+        return 0;
+    };
+    txt.split_whitespace()
+        .next()
+        .and_then(|s| s.split('.').next())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn read_load_avg() -> String {
+    let Ok(txt) = fs::read_to_string("/proc/loadavg") else {
+        return String::new();
+    };
+    let parts: Vec<&str> = txt.split_whitespace().take(3).collect();
+    parts.join(" ")
+}
+
+fn read_storage_mounts(root: &Path) -> Vec<MountStat> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = root;
+        return Vec::new();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(out) = std::process::Command::new("df").arg("-Pk").output() else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let root_str = root.to_string_lossy();
+        let root_prefix = if root_str == "/" {
+            "/".to_string()
+        } else {
+            format!("{}/", root_str.trim_end_matches('/'))
+        };
+        let mut mounts = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 6 {
+                continue;
+            }
+            let fs_name = cols[0];
+            let Ok(total_kb) = cols[1].parse::<u64>() else {
+                continue;
+            };
+            let Ok(used_kb) = cols[2].parse::<u64>() else {
+                continue;
+            };
+            let Ok(avail_kb) = cols[3].parse::<u64>() else {
+                continue;
+            };
+            let mp = cols[5..].join(" ");
+            let is_relevant = mp == "/" || mp == root_str || mp.starts_with(&root_prefix);
+            if !is_relevant || !seen.insert(mp.clone()) {
+                continue;
+            }
+            // Skip tiny pseudo tmpfs container mount (e.g. 4MB /mnt wrapper) when not rootfs
+            if mp != "/" && fs_name == "tmpfs" && total_kb <= 16384 {
+                continue;
+            }
+            let total_bytes = total_kb.saturating_mul(1024);
+            let used_bytes = used_kb.saturating_mul(1024);
+            let avail_bytes = avail_kb.saturating_mul(1024);
+            let used_pct = if total_kb > 0 {
+                ((used_kb.saturating_mul(100) + total_kb / 2) / total_kb).min(100) as u32
+            } else {
+                0
+            };
+            mounts.push(MountStat {
+                mount: mp,
+                total_bytes,
+                used_bytes,
+                avail_bytes,
+                used_pct,
+            });
+        }
+        mounts.sort_by(|a, b| {
+            let a_root = a.mount == "/";
+            let b_root = b.mount == "/";
+            a_root.cmp(&b_root).then_with(|| a.mount.cmp(&b.mount))
+        });
+        mounts
+    }
+}
+
+fn handle_status(
+    stream: &mut TcpStream,
+    index: &Arc<FileIndex>,
+    transcoder: &Arc<Transcoder>,
+    active_conns: &AtomicUsize,
+    bind_addr: &str,
+    started_unix: u64,
+) {
     let syncing = index.syncing.load(Ordering::Relaxed);
     let (
         ready,
@@ -173,10 +328,37 @@ fn handle_status(stream: &mut TcpStream, index: &Arc<FileIndex>, transcoder: &Ar
 
     let stats = index.last_stats.lock().map(|s| s.clone()).unwrap_or_default();
     let pregen = transcoder.idle_thumb_stats();
-    let mut out = String::with_capacity(768);
+    let (active_streams, active_hls) = transcoder.active_playback_counts();
+    let (sys_mem_total_kb, sys_mem_avail_kb) = read_sys_mem_kb();
+    let process_rss_kb = read_process_rss_kb();
+    let sys_uptime_secs = read_sys_uptime_secs();
+    let service_uptime_secs = unix_now().saturating_sub(started_unix);
+    let load_avg = read_load_avg();
+    let cpu_cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let mounts = read_storage_mounts(&index.root);
+
+    let mut mounts_json = String::with_capacity(256);
+    mounts_json.push('[');
+    for (i, m) in mounts.iter().enumerate() {
+        if i > 0 {
+            mounts_json.push(',');
+        }
+        let _ = write!(
+            mounts_json,
+            "{{\"mount\":{},\"total_bytes\":{},\"used_bytes\":{},\"avail_bytes\":{},\"used_pct\":{}}}",
+            json_string(&m.mount),
+            m.total_bytes,
+            m.used_bytes,
+            m.avail_bytes,
+            m.used_pct
+        );
+    }
+    mounts_json.push(']');
+
+    let mut out = String::with_capacity(1280);
     let _ = write!(
         out,
-        "{{\"ok\":true,\"ready\":{},\"syncing\":{},\"root\":{},\"multi_disk\":{},\"disk_count\":{},\"transcode\":{},\"transcode_engine\":{},\"indexed_dirs\":{},\"total_files\":{},\"total_dirs\":{},\"total_size\":{},\"root_hash\":{},\"last_sync_unix\":{},\"loaded_from_manifest\":{},\"thumb_pregen\":{{\"enabled\":{},\"running\":{},\"completed\":{},\"cap_reached\":{},\"total\":{},\"cached\":{},\"generated\":{},\"failed\":{},\"cache_bytes\":{},\"max_bytes\":{}}},\"last_sync\":{{\"mode\":{},\"scope\":{},\"scanned_dirs\":{},\"skipped_dirs\":{},\"changed_dirs\":{},\"elapsed_ms\":{},\"manifest_written\":{},\"finished_unix\":{}}}}}",
+        "{{\"ok\":true,\"ready\":{},\"syncing\":{},\"root\":{},\"multi_disk\":{},\"disk_count\":{},\"transcode\":{},\"transcode_engine\":{},\"indexed_dirs\":{},\"total_files\":{},\"total_dirs\":{},\"total_size\":{},\"root_hash\":{},\"last_sync_unix\":{},\"loaded_from_manifest\":{},\"thumb_pregen\":{{\"enabled\":{},\"running\":{},\"completed\":{},\"cap_reached\":{},\"total\":{},\"cached\":{},\"generated\":{},\"failed\":{},\"cache_bytes\":{},\"max_bytes\":{}}},\"last_sync\":{{\"mode\":{},\"scope\":{},\"scanned_dirs\":{},\"skipped_dirs\":{},\"changed_dirs\":{},\"elapsed_ms\":{},\"manifest_written\":{},\"finished_unix\":{}}},\"router\":{{\"version\":{},\"pid\":{},\"bind\":{},\"service_uptime_secs\":{},\"sys_uptime_secs\":{},\"cpu_cores\":{},\"load_avg\":{},\"process_rss_kb\":{},\"sys_mem_total_kb\":{},\"sys_mem_avail_kb\":{},\"active_conns\":{},\"active_streams\":{},\"active_hls\":{},\"hw_vaapi\":{},\"mounts\":{}}}}}",
         ready,
         syncing,
         json_string(&index.root.to_string_lossy()),
@@ -209,6 +391,21 @@ fn handle_status(stream: &mut TcpStream, index: &Arc<FileIndex>, transcoder: &Ar
         stats.elapsed_ms,
         stats.manifest_written,
         stats.finished_unix,
+        json_string(env!("CARGO_PKG_VERSION")),
+        std::process::id(),
+        json_string(bind_addr),
+        service_uptime_secs,
+        sys_uptime_secs,
+        cpu_cores,
+        json_string(&load_avg),
+        process_rss_kb,
+        sys_mem_total_kb,
+        sys_mem_avail_kb,
+        active_conns.load(Ordering::Relaxed),
+        active_streams,
+        active_hls,
+        transcoder.hw_vaapi,
+        mounts_json,
     );
     write_json(stream, 200, &out);
 }

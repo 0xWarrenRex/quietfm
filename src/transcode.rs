@@ -662,18 +662,15 @@ impl Transcoder {
             .unwrap_or_default()
     }
 
+    pub fn active_playback_counts(&self) -> (usize, usize) {
+        let streams = self.active_streams.lock().map(|m| m.len()).unwrap_or(0);
+        let hls = self.hls_sessions.lock().map(|m| m.len()).unwrap_or(0);
+        (streams, hls)
+    }
+
     pub fn has_active_playback(&self) -> bool {
-        let has_stream = self
-            .active_streams
-            .lock()
-            .map(|m| !m.is_empty())
-            .unwrap_or(false);
-        let has_hls = self
-            .hls_sessions
-            .lock()
-            .map(|m| !m.is_empty())
-            .unwrap_or(false);
-        has_stream || has_hls
+        let (streams, hls) = self.active_playback_counts();
+        streams > 0 || hls > 0
     }
 
     pub fn start_idle_pregen_worker(

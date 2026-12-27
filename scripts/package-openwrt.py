@@ -44,8 +44,20 @@ def build_ipk(
 ) -> None:
     init_script = read_lf(repo_root / "openwrt" / "init.d" / "quietfm")
     hotplug_script = read_lf(repo_root / "openwrt" / "hotplug.d" / "96-quietfm-sync")
+    ctl_script = read_lf(repo_root / "openwrt" / "luci" / "quietfm-ctl")
+    luci_menu = read_lf(repo_root / "openwrt" / "luci" / "menu.d" / "luci-app-quietfm.json")
+    luci_acl = read_lf(repo_root / "openwrt" / "luci" / "acl.d" / "luci-app-quietfm.json")
+    luci_view = read_lf(repo_root / "openwrt" / "luci" / "view" / "quietfm" / "status.js")
 
-    installed_size = len(binary_bytes) + len(init_script) + len(hotplug_script)
+    installed_size = (
+        len(binary_bytes)
+        + len(init_script)
+        + len(hotplug_script)
+        + len(ctl_script)
+        + len(luci_menu)
+        + len(luci_acl)
+        + len(luci_view)
+    )
     control_txt = (
         f"Package: quietfm\n"
         f"Version: {version}-1\n"
@@ -54,13 +66,15 @@ def build_ipk(
         f"Section: utils\n"
         f"Priority: optional\n"
         f"Installed-Size: {installed_size}\n"
-        f"Description: Lightweight quiet multi-disk web file manager with Merkle hash manifest.\n"
+        f"Description: Lightweight quiet multi-disk web file manager with Merkle hash manifest and LuCI status view.\n"
     ).encode("utf-8")
 
     postinst = (
         "#!/bin/sh\n"
         "[ -n \"${IPKG_INSTROOT}\" ] && exit 0\n"
         "mkdir -p /root/quietfm\n"
+        "rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true\n"
+        "/etc/init.d/rpcd reload 2>/dev/null || /etc/init.d/rpcd restart 2>/dev/null || true\n"
         "/etc/init.d/quietfm enable 2>/dev/null || true\n"
         "/etc/init.d/quietfm restart 2>/dev/null || /etc/init.d/quietfm start 2>/dev/null || true\n"
         "exit 0\n"
@@ -71,6 +85,7 @@ def build_ipk(
         "[ -n \"${IPKG_INSTROOT}\" ] && exit 0\n"
         "/etc/init.d/quietfm stop 2>/dev/null || true\n"
         "/etc/init.d/quietfm disable 2>/dev/null || true\n"
+        "rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true\n"
         "exit 0\n"
     ).encode("utf-8")
 
@@ -85,8 +100,12 @@ def build_ipk(
     data_tar = make_targz_bytes(
         [
             ("./usr/local/bin/quietfm", binary_bytes, 0o755),
+            ("./usr/bin/quietfm-ctl", ctl_script, 0o755),
             ("./etc/init.d/quietfm", init_script, 0o755),
             ("./etc/hotplug.d/block/96-quietfm-sync", hotplug_script, 0o755),
+            ("./usr/share/luci/menu.d/luci-app-quietfm.json", luci_menu, 0o644),
+            ("./usr/share/rpcd/acl.d/luci-app-quietfm.json", luci_acl, 0o644),
+            ("./www/luci-static/resources/view/quietfm/status.js", luci_view, 0o644),
         ]
     )
 

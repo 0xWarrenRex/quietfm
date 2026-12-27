@@ -1,0 +1,13 @@
+{
+	"admin/services/quietfm": {
+		"title": "QuietFM",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "quietfm/status"
+		},
+		"depends": {
+			"acl": [ "luci-app-quietfm" ]
+		}
+	}
+}

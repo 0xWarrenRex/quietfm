@@ -1,0 +1,15 @@
+{
+	"luci-app-quietfm": {
+		"description": "Grant permissions for QuietFM LuCI status and control page",
+		"read": {
+			"file": {
+				"/usr/bin/quietfm-ctl": [ "exec" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/bin/quietfm-ctl": [ "exec" ]
+			}
+		}
+	}
+}

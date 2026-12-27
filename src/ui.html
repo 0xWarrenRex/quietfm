@@ -177,6 +177,137 @@ body.modal-open .table-wrapper {
 .pill.ok { color: var(--ok); }
 .pill.syncing { color: var(--brand); border-color: var(--brand); }
 
+.pill-btn {
+  font: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.pill-btn:hover {
+  border-color: var(--brand);
+}
+
+dialog#dlg-router-status {
+  inline-size: min(560px, calc(100vw - 20px));
+}
+
+.rstat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rstat-head h2 {
+  margin: 0;
+  font-size: 1rem;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rstat-badge {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ok) 15%, transparent);
+  color: var(--ok);
+}
+
+.rstat-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.rstat-card {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-inline-size: 0;
+}
+
+.rstat-k {
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+
+.rstat-v {
+  font-size: 0.88rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rstat-sub {
+  font-size: 0.74rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.rstat-bar {
+  block-size: 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--border) 80%, transparent);
+  overflow: hidden;
+  margin-top: 3px;
+}
+
+.rstat-bar > i {
+  display: block;
+  block-size: 100%;
+  background: var(--brand);
+  border-radius: 999px;
+}
+
+.rstat-mounts {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-block-size: 210px;
+  overflow-y: auto;
+}
+
+.rstat-mount-row {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rstat-mount-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.82rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.rstat-mount-path {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 520px) {
+  .rstat-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 .toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -1836,7 +1967,7 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
   <header class="topbar">
     <div class="brand">
       <h1>QuietFM</h1>
-      <span id="status-pill" class="pill">加载清单中…</span>
+      <button type="button" id="status-pill" class="pill pill-btn" title="点击查看路由端运行状态">加载清单中…</button>
     </div>
     <div class="toolbar">
       <div class="search-box">
@@ -2073,6 +2204,21 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
   </div>
 </dialog>
 
+<dialog id="dlg-router-status" closedby="any" aria-labelledby="dlg-rstat-title">
+  <div class="dlg-body">
+    <div class="rstat-head">
+      <h2 id="dlg-rstat-title">路由端运行状态 <span id="rstat-badge" class="rstat-badge">运行中</span></h2>
+      <button type="button" id="btn-rstat-close" class="btn-close-x" aria-label="关闭">×</button>
+    </div>
+    <div id="rstat-grid" class="rstat-grid"></div>
+    <div id="rstat-mounts" class="rstat-mounts"></div>
+    <div class="dlg-actions">
+      <button type="button" id="btn-rstat-sync" class="btn">增量刷新</button>
+      <button type="button" id="btn-rstat-refresh" class="btn primary">立即刷新</button>
+    </div>
+  </div>
+</dialog>
+
 <script>
 (() => {
   const $ = (id) => document.getElementById(id);
@@ -2102,8 +2248,9 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
   const dlgMove = $('dlg-move');
   const dlgMkdir = $('dlg-mkdir');
   const dlgCache = $('dlg-cache');
+  const dlgRouterStatus = $('dlg-router-status');
   const dlgPreview = $('dlg-preview');
-  const allDialogs = [dlgDelete, dlgRename, dlgMove, dlgMkdir, dlgCache, dlgPreview];
+  const allDialogs = [dlgDelete, dlgRename, dlgMove, dlgMkdir, dlgCache, dlgRouterStatus, dlgPreview];
 
   // Freeze background list completely while any modal dialog is open without tearing down the scroll layer
   let bgLocked = false;
@@ -3500,19 +3647,136 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
         countSpan.className = 'm-hide';
         countSpan.textContent = ` · ${st.total_files.toLocaleString()} 文件 · ${st.total_dirs.toLocaleString()} 目录`;
         statusPill.appendChild(countSpan);
-        statusPill.className = 'pill ok';
-        statusPill.title = `Root Hash: ${st.root_hash} | 根目录: ${st.root}`;
+        statusPill.className = 'pill pill-btn ok';
+        statusPill.title = `点击查看路由端状态 | Root Hash: ${st.root_hash}`;
       } else {
         statusPill.textContent = '等待首次索引…';
-        statusPill.className = 'pill';
+        statusPill.className = 'pill pill-btn';
       }
       return st;
     } catch (e) {
       statusPill.textContent = '连接异常';
-      statusPill.className = 'pill';
+      statusPill.className = 'pill pill-btn';
       return null;
     }
   }
+
+  let rstatPollTimer = null;
+
+  function fmtUptime(secs) {
+    const s = Math.max(0, Math.floor(Number(secs) || 0));
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    if (d > 0) return `${d}天 ${h}时 ${m}分`;
+    if (h > 0) return `${h}时 ${m}分`;
+    return `${m}分 ${s % 60}秒`;
+  }
+
+  function renderRouterStatusModal(st) {
+    const grid = $('rstat-grid');
+    const mountsEl = $('rstat-mounts');
+    const badge = $('rstat-badge');
+    if (!st || !st.router) {
+      badge.textContent = '无法连接';
+      grid.innerHTML = '<div class="rstat-card"><span class="rstat-k">状态</span><span class="rstat-v">无法获取路由端状态</span></div>';
+      mountsEl.innerHTML = '';
+      return;
+    }
+    const r = st.router;
+    const pg = st.thumb_pregen || {};
+    badge.textContent = st.syncing ? '索引同步中' : `v${r.version} 运行中`;
+
+    const memTotal = (r.sys_mem_total_kb || 0) * 1024;
+    const memAvail = (r.sys_mem_avail_kb || 0) * 1024;
+    const memUsed = Math.max(0, memTotal - memAvail);
+    const memPct = memTotal > 0 ? Math.min(100, Math.round((memUsed / memTotal) * 100)) : 0;
+    const rssBytes = (r.process_rss_kb || 0) * 1024;
+
+    const hwText = r.hw_vaapi ? 'VA-API 核显硬解可用' : (st.transcode ? 'CPU 软解 (libx264)' : '仅直接串流');
+    const activePlay = (r.active_streams || 0) + (r.active_hls || 0);
+    const pgState = !pg.enabled ? '未启用' : (pg.running ? '闲时生成中' : (pg.cap_reached ? '已达上限' : (pg.completed ? '已全部预生成' : '闲时待命')));
+
+    const cards = [
+      { k: '服务进程', v: `PID ${r.pid} · ${r.bind}`, s: `服务运行 ${fmtUptime(r.service_uptime_secs)} · 占用 ${fmtBytes(rssBytes)}` },
+      { k: '路由器系统', v: `负载 ${r.load_avg || '—'} (${r.cpu_cores || 1} 核)`, s: `系统运行 ${fmtUptime(r.sys_uptime_secs)} · 当前连接 ${r.active_conns || 0}` },
+      { k: '路由器内存', v: memTotal > 0 ? `${fmtBytes(memUsed)} / ${fmtBytes(memTotal)} (${memPct}%)` : '—', s: memTotal > 0 ? `可用 ${fmtBytes(memAvail)}` : '', pct: memTotal > 0 ? memPct : null },
+      { k: '视频硬解与转码', v: hwText, s: `活跃转码 ${activePlay}（直推 ${r.active_streams || 0} / HLS ${r.active_hls || 0}）` },
+      { k: '文件索引清单', v: `${(st.total_files || 0).toLocaleString()} 文件 · ${(st.total_dirs || 0).toLocaleString()} 目录`, s: `总容量 ${fmtBytes(st.total_size || 0)} · Hash ${(st.root_hash || '—').slice(0, 12)}` },
+      { k: '闲时封面预生成', v: `${pgState}（${pg.cached || 0}/${pg.total || 0}）`, s: `已占 ${fmtBytes(pg.cache_bytes || 0)} / ${fmtBytes(pg.max_bytes || 0)}` },
+    ];
+
+    grid.textContent = '';
+    for (const c of cards) {
+      const card = document.createElement('div');
+      card.className = 'rstat-card';
+      const kEl = document.createElement('span');
+      kEl.className = 'rstat-k';
+      kEl.textContent = c.k;
+      const vEl = document.createElement('span');
+      vEl.className = 'rstat-v';
+      vEl.textContent = c.v;
+      card.append(kEl, vEl);
+      if (c.s) {
+        const sEl = document.createElement('span');
+        sEl.className = 'rstat-sub';
+        sEl.textContent = c.s;
+        card.appendChild(sEl);
+      }
+      if (typeof c.pct === 'number') {
+        const bar = document.createElement('div');
+        bar.className = 'rstat-bar';
+        const fill = document.createElement('i');
+        fill.style.width = `${c.pct}%`;
+        bar.appendChild(fill);
+        card.appendChild(bar);
+      }
+      grid.appendChild(card);
+    }
+
+    mountsEl.textContent = '';
+    for (const m of (r.mounts || [])) {
+      const row = document.createElement('div');
+      row.className = 'rstat-mount-row';
+      const top = document.createElement('div');
+      top.className = 'rstat-mount-top';
+      const pEl = document.createElement('span');
+      pEl.className = 'rstat-mount-path';
+      pEl.textContent = m.mount === '/' ? '/ (路由器系统盘)' : m.mount;
+      const uEl = document.createElement('span');
+      uEl.textContent = `${fmtBytes(m.used_bytes)} / ${fmtBytes(m.total_bytes)} (${m.used_pct}%) · 余 ${fmtBytes(m.avail_bytes)}`;
+      top.append(pEl, uEl);
+      const bar = document.createElement('div');
+      bar.className = 'rstat-bar';
+      const fill = document.createElement('i');
+      fill.style.width = `${m.used_pct}%`;
+      bar.appendChild(fill);
+      row.append(top, bar);
+      mountsEl.appendChild(row);
+    }
+  }
+
+  async function refreshRouterStatusModal() {
+    const st = await refreshStatus();
+    if (dlgRouterStatus.open) renderRouterStatusModal(st);
+  }
+
+  statusPill.addEventListener('click', () => {
+    openModal(dlgRouterStatus);
+    refreshRouterStatusModal();
+    clearInterval(rstatPollTimer);
+    rstatPollTimer = setInterval(refreshRouterStatusModal, 3000);
+  });
+  $('btn-rstat-close').addEventListener('click', () => dlgRouterStatus.close('close'));
+  $('btn-rstat-refresh').addEventListener('click', () => refreshRouterStatusModal());
+  $('btn-rstat-sync').addEventListener('click', () => {
+    triggerSync('fast');
+    setTimeout(refreshRouterStatusModal, 400);
+  });
+  dlgRouterStatus.addEventListener('close', () => {
+    clearInterval(rstatPollTimer);
+    rstatPollTimer = null;
+  });
 
   function extractNameNums(name) {
     const dot = name.lastIndexOf('.');
