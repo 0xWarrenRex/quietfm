@@ -3179,6 +3179,42 @@ dialog::backdrop {
     }
   }
 
+  function extractNameNums(name) {
+    const dot = name.lastIndexOf('.');
+    const base = dot > 0 ? name.slice(0, dot) : name;
+    const m = base.match(/\d+/g);
+    return m ? m.map((s) => Number(s)) : null;
+  }
+
+  function compareByNameNumberAsc(nameA, nameB) {
+    const na = extractNameNums(nameA);
+    const nb = extractNameNums(nameB);
+    if (na && nb) {
+      const len = Math.min(na.length, nb.length);
+      for (let i = 0; i < len; i++) {
+        if (na[i] !== nb[i]) return na[i] - nb[i];
+      }
+      if (na.length !== nb.length) return na.length - nb.length;
+    } else if (na && !nb) {
+      return -1;
+    } else if (!na && nb) {
+      return 1;
+    }
+    return collator.compare(nameA, nameB);
+  }
+
+  function setSortHeader(colIdx, dir) {
+    const cells = table.tHead.rows[0].cells;
+    const th = cells[colIdx];
+    if (!th) return;
+    for (const h of cells) h.removeAttribute('aria-sort');
+    th.setAttribute('aria-sort', dir);
+    const val = `${colIdx}:${dir}`;
+    if ([...mobileSort.options].some((o) => o.value === val)) {
+      mobileSort.value = val;
+    }
+  }
+
   function applyCurrentSort() {
     const activeTh = table.tHead.querySelector('th[aria-sort]');
     if (!activeTh) return;
@@ -3193,11 +3229,19 @@ dialog::backdrop {
     const keyed = rows.map((row) => {
       const cell = row.cells[index];
       const raw = cell.dataset.value !== undefined ? cell.dataset.value : cell.textContent.trim();
-      return { row, val: type === 'number' ? Number(raw) : raw };
+      return { row, item: row._item || null, val: type === 'number' ? Number(raw) : raw };
     });
-    keyed.sort((a, b) =>
-      factor * (type === 'number' ? a.val - b.val : collator.compare(a.val, b.val))
-    );
+    keyed.sort((a, b) => {
+      if (index === 0 && a.item && b.item) {
+        if (a.item.is_dir !== b.item.is_dir) {
+          return factor * (a.item.is_dir ? -1 : 1);
+        }
+        if (!a.item.is_dir && a.item.kind === 'image' && b.item.kind === 'image') {
+          return factor * compareByNameNumberAsc(a.item.name, b.item.name);
+        }
+      }
+      return factor * (type === 'number' ? a.val - b.val : collator.compare(a.val, b.val));
+    });
     for (const item of keyed) {
       if (typeof tbody.moveBefore === 'function') {
         tbody.moveBefore(item.row, null);
@@ -3211,14 +3255,9 @@ dialog::backdrop {
     const th = table.tHead.rows[0].cells[colIdx];
     if (!th) return;
     const dir = forcedDir || (th.getAttribute('aria-sort') === 'ascending' ? 'descending' : 'ascending');
-    for (const h of table.tHead.rows[0].cells) h.removeAttribute('aria-sort');
-    th.setAttribute('aria-sort', dir);
+    setSortHeader(colIdx, dir);
     const rows = [...tbody.rows];
     sortRowsInPlace(rows, th.cellIndex, th.dataset.type || 'text', dir);
-    const val = `${colIdx}:${dir}`;
-    if ([...mobileSort.options].some((o) => o.value === val)) {
-      mobileSort.value = val;
-    }
     attachVisibleThumbObserver();
   }
 
@@ -3280,7 +3319,12 @@ dialog::backdrop {
       addStat('递归子目录:', `${data.total_dirs.toLocaleString()} 个`, 'stat-counts');
       addStat('本层直属:', `${data.direct_dirs} 目录 · ${data.direct_files} 文件 (${fmtBytes(data.direct_size)})`, 'stat-counts');
 
-      const items = [...(data.subdirs || []), ...(data.files || [])];
+      const fileList = data.files || [];
+      const imgCount = fileList.filter((f) => f.kind === 'image').length;
+      const isImageDir = imgCount > 0 && imgCount >= fileList.length - imgCount;
+      setSortHeader(isImageDir ? 0 : 1, isImageDir ? 'ascending' : 'descending');
+
+      const items = [...(data.subdirs || []), ...fileList];
       currentItems = items;
       tbody.textContent = '';
       if (items.length === 0) {
@@ -3429,15 +3473,20 @@ dialog::backdrop {
       spCnt.appendChild(s1);
       dirStats.appendChild(spCnt);
 
-      currentItems = data.hits;
+      const hits = data.hits || [];
+      if (kind === 'image' || (hits.length > 1 && hits.every((h) => !h.is_dir && h.kind === 'image'))) {
+        hits.sort((a, b) => compareByNameNumberAsc(a.name, b.name));
+        setSortHeader(0, 'ascending');
+      }
+      currentItems = hits;
       tbody.textContent = '';
-      if (data.hits.length === 0) {
+      if (hits.length === 0) {
         emptyBox.textContent = '未找到匹配的文件或文件夹';
         emptyBox.hidden = false;
       } else {
         emptyBox.hidden = true;
         const frag = document.createDocumentFragment();
-        for (const h of data.hits) frag.appendChild(createRow(h, 0, true));
+        for (const h of hits) frag.appendChild(createRow(h, 0, true));
         tbody.appendChild(frag);
         attachVisibleThumbObserver();
       }
@@ -4070,7 +4119,18 @@ dialog::backdrop {
     }
     if (isDirectMedia(item)) {
       const ordered = [...tbody.rows].map((r) => r._item).filter(isDirectMedia);
-      mediaGallery = ordered.length ? ordered : currentItems.filter(isDirectMedia);
+      let gallery = ordered.length ? ordered : currentItems.filter(isDirectMedia);
+      if (item.kind === 'image') {
+        const imgs = gallery.filter((x) => x.kind === 'image');
+        const activeTh = table.tHead.querySelector('th[aria-sort]');
+        const isManualNonName = activeTh && activeTh.cellIndex !== 0 && currentMode === 'list';
+        // Always keep image gallery in ascending numeric-name order unless viewing a non-image-sorted mixed folder where user explicitly sorted by time
+        if (!isManualNonName || (activeTh && activeTh.cellIndex === 1)) {
+          imgs.sort((a, b) => compareByNameNumberAsc(a.name, b.name));
+        }
+        gallery = imgs;
+      }
+      mediaGallery = gallery;
       mediaGalleryIdx = mediaGallery.findIndex((x) => x.path === item.path);
     } else {
       mediaGallery = [];
