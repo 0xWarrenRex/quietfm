@@ -648,6 +648,10 @@ impl Transcoder {
     }
 }
 
+pub fn is_4k_resolution(width: u32, height: u32) -> bool {
+    width >= 3840 || height >= 2160
+}
+
 pub fn compute_target_height(src_h: u32, max_h: u32) -> u32 {
     if max_h == 0 {
         return if src_h >= 2 { src_h & !1 } else { 1080 };
@@ -877,6 +881,18 @@ mod tests {
         assert_eq!(compute_target_height(721, 1080), 720);
         assert_eq!(compute_target_height(0, 720), 720);
         assert_eq!(compute_target_height(2160, 480), 480);
+    }
+
+    #[test]
+    fn test_is_4k_resolution() {
+        assert!(is_4k_resolution(3840, 2160));
+        assert!(is_4k_resolution(3840, 1600));
+        assert!(is_4k_resolution(2160, 3840));
+        assert!(is_4k_resolution(4096, 2160));
+        assert!(!is_4k_resolution(2560, 1440));
+        assert!(!is_4k_resolution(1920, 1080));
+        assert!(!is_4k_resolution(1280, 720));
+        assert!(!is_4k_resolution(0, 0));
     }
 
     #[test]

@@ -22,7 +22,7 @@ Lightweight, quiet, multi-disk web file manager written in pure Rust with zero t
   - 点击文件名即可直接播放视频或大图灯箱查看图片（支持缩放与左右滑动切换）。
 - **实时转封装 / 硬件转码与画质切换 · Real-Time Remux / Transcode & Quality Selector**
   - 自动检测 FFmpeg 与 Intel VA-API 核显硬件加速（支持 `h264_vaapi` + `scale_vaapi` 全硬件链路及 `libx264` 软编兜底）。
-  - **默认以 1080p 压缩画质播放**（不默认播放原画），支持按需切换 `1080p` / `720p` / `480p` / `原画转封装 (Remux)` / `原画直通`，同时兼容桌面浏览器零临时文件 fMP4 实时流与 iPhone/Safari 内存盘原生 HLS 流，支持全片任意时间点拖拽跳转。
+  - **智能解码规则**：**4K 以下分辨率默认原分辨率直接串流**（不走路由解压，零路由负载）；**4K 及以上默认路由硬解压缩至 1080p 播放**；播放中随时可一键在「直接串流 / 路由硬解」与 `1080p` / `720p` / `480p` / `原画转封装` 间切换并保持当前进度。
 - **极致轻量 · Tiny Footprint**
   - 零外部 Rust Crate 依赖，纯标准库静态 musl 单文件（约 **700 KB**），运行内存约 **5 MB**（3 万+ 文件实测）。
 

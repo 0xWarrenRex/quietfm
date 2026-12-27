@@ -14,7 +14,7 @@ use crate::index::{
     validate_single_name, FileIndex,
 };
 use crate::json::{escape_json_str, json_string, parse_json};
-use crate::transcode::{Quality, Transcoder};
+use crate::transcode::{is_4k_resolution, Quality, Transcoder};
 
 const UI_HTML: &str = include_str!("ui.html");
 const MAX_CONCURRENT_CONNS: usize = 64;
@@ -659,18 +659,26 @@ fn handle_video_info(
         return write_json_err(stream, 400, "not a file");
     }
     let meta = transcoder.probe(&rel, &abs);
-    let default_q = if transcoder.can_transcode() {
+    let is_4k = is_4k_resolution(meta.width, meta.height);
+    let default_mode = if is_4k && transcoder.can_transcode() {
+        "hw"
+    } else {
+        "direct"
+    };
+    let default_q = if default_mode == "hw" {
         "1080p"
     } else {
         "original"
     };
-    let mut out = String::with_capacity(384);
+    let mut out = String::with_capacity(448);
     let _ = write!(
         out,
-        "{{\"ok\":true,\"transcode\":{},\"can_remux\":{},\"engine\":{},\"default_quality\":{},\"duration\":{:.3},\"bitrate\":{},\"width\":{},\"height\":{},\"video_codec\":{},\"audio_codec\":{},\"pix_fmt\":{}}}",
+        "{{\"ok\":true,\"transcode\":{},\"can_remux\":{},\"engine\":{},\"is_4k\":{},\"default_mode\":{},\"default_quality\":{},\"duration\":{:.3},\"bitrate\":{},\"width\":{},\"height\":{},\"video_codec\":{},\"audio_codec\":{},\"pix_fmt\":{}}}",
         transcoder.can_transcode(),
         transcoder.can_remux(),
         json_string(transcoder.engine_name()),
+        is_4k,
+        json_string(default_mode),
         json_string(default_q),
         meta.duration,
         meta.bitrate,
