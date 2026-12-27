@@ -92,6 +92,11 @@ fn handle_conn(
     };
     last_activity_unix.store(unix_now(), Ordering::Relaxed);
 
+    if req.path == "/dav" || req.path.starts_with("/dav/") {
+        handle_webdav(&mut stream, &index, &req);
+        return Ok(());
+    }
+
     if (req.method == "GET" || req.method == "HEAD") && req.path.starts_with("/api/video/hls/") {
         handle_video_hls_file(
             &mut stream,
@@ -766,26 +771,17 @@ fn handle_delete(stream: &mut TcpStream, index: &Arc<FileIndex>, body: &[u8]) {
     write_json(stream, 200, "{\"ok\":true}");
 }
 
-fn handle_raw(
+fn serve_file_range(
     stream: &mut TcpStream,
-    index: &Arc<FileIndex>,
-    query: &HashMap<String, String>,
+    abs: &Path,
     headers: &HashMap<String, String>,
     head_only: bool,
+    download: bool,
 ) {
-    let raw_path = match query.get("path") {
-        Some(p) => p,
-        None => return write_json_err(stream, 400, "missing path"),
-    };
-    let download = query.get("download").map(|s| s == "1").unwrap_or(false);
-    let (_rel, abs) = match index.resolve_existing_safe(raw_path) {
-        Ok(x) => x,
-        Err(e) => return write_json_err(stream, 404, &e),
-    };
     if !abs.is_file() {
         return write_json_err(stream, 400, "not a file");
     }
-    let mut file = match File::open(&abs) {
+    let mut file = match File::open(abs) {
         Ok(f) => f,
         Err(e) => return write_json_err(stream, 500, &e.to_string()),
     };
@@ -795,7 +791,7 @@ fn handle_raw(
     };
 
     let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
-    let mime = mime_for_path(&abs);
+    let mime = mime_for_path(abs);
     let filename = abs
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -857,6 +853,286 @@ fn handle_raw(
                 remaining -= n as u64;
             }
             Err(_) => break,
+        }
+    }
+}
+
+fn handle_raw(
+    stream: &mut TcpStream,
+    index: &Arc<FileIndex>,
+    query: &HashMap<String, String>,
+    headers: &HashMap<String, String>,
+    head_only: bool,
+) {
+    let raw_path = match query.get("path") {
+        Some(p) => p,
+        None => return write_json_err(stream, 400, "missing path"),
+    };
+    let download = query.get("download").map(|s| s == "1").unwrap_or(false);
+    let (_rel, abs) = match index.resolve_existing_safe(raw_path) {
+        Ok(x) => x,
+        Err(e) => return write_json_err(stream, 404, &e),
+    };
+    serve_file_range(stream, &abs, headers, head_only, download);
+}
+
+fn escape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn dav_href(rel: &str, is_dir: bool) -> String {
+    if rel.is_empty() {
+        return "/dav/".to_string();
+    }
+    let mut out = String::with_capacity(rel.len() + 16);
+    out.push_str("/dav/");
+    for (i, seg) in rel.split('/').enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str(&percent_encode_uri(seg));
+    }
+    if is_dir {
+        out.push('/');
+    }
+    out
+}
+
+fn format_http_date(mtime_ms: i64) -> String {
+    let secs = (mtime_ms / 1000).max(0);
+    let days = secs / 86400;
+    let rem = secs % 86400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let dow = ((days + 4) % 7) as usize; // 1970-01-01 was Thursday (4)
+    let wdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    // Civil date from days since 1970-01-01 (Howard Hinnant algorithm)
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+        wdays[dow],
+        d,
+        months[(m - 1) as usize],
+        year,
+        hour,
+        min,
+        sec
+    )
+}
+
+fn push_dav_dir_response(xml: &mut String, rel: &str, name: &str, mtime_ms: i64) {
+    let href = dav_href(rel, true);
+    let disp = if name.is_empty() { "dav" } else { name };
+    let _ = write!(
+        xml,
+        "<D:response><D:href>{}</D:href><D:propstat><D:prop><D:displayname>{}</D:displayname><D:resourcetype><D:collection/></D:resourcetype><D:getlastmodified>{}</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+        escape_xml(&href),
+        escape_xml(disp),
+        format_http_date(mtime_ms),
+    );
+}
+
+fn push_dav_file_response(xml: &mut String, rel: &str, name: &str, size: u64, mtime_ms: i64) {
+    let href = dav_href(rel, false);
+    let mime = mime_for_path(Path::new(name));
+    let etag = format!("\"{:x}-{:x}\"", size, mtime_ms.max(0));
+    let _ = write!(
+        xml,
+        "<D:response><D:href>{}</D:href><D:propstat><D:prop><D:displayname>{}</D:displayname><D:resourcetype/><D:getcontentlength>{}</D:getcontentlength><D:getcontenttype>{}</D:getcontenttype><D:getlastmodified>{}</D:getlastmodified><D:getetag>{}</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+        escape_xml(&href),
+        escape_xml(name),
+        size,
+        escape_xml(mime),
+        format_http_date(mtime_ms),
+        escape_xml(&etag),
+    );
+}
+
+fn handle_webdav(stream: &mut TcpStream, index: &Arc<FileIndex>, req: &HttpRequest) {
+    let sub_raw = req
+        .path
+        .strip_prefix("/dav")
+        .unwrap_or("")
+        .trim_matches('/');
+    let rel = match sanitize_rel_path(sub_raw) {
+        Ok(p) => p,
+        Err(_) => return write_response(stream, 400, "text/plain; charset=utf-8", b"Bad Path", &[]),
+    };
+
+    match req.method.as_str() {
+        "OPTIONS" => {
+            write_response(
+                stream,
+                200,
+                "text/plain; charset=utf-8",
+                b"",
+                &[
+                    ("DAV", "1"),
+                    ("Allow", "OPTIONS, GET, HEAD, PROPFIND"),
+                    ("MS-Author-Via", "DAV"),
+                ],
+            );
+        }
+        "PROPFIND" => {
+            let depth = req
+                .headers
+                .get("depth")
+                .map(|s| s.trim())
+                .unwrap_or("1");
+            let guard = match index.data.read() {
+                Ok(g) => g,
+                Err(_) => {
+                    return write_response(
+                        stream,
+                        500,
+                        "text/plain; charset=utf-8",
+                        b"Index Locked",
+                        &[],
+                    )
+                }
+            };
+            let mut xml = String::with_capacity(2048);
+            xml.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">");
+            if let Some(dir) = guard.dirs.get(&rel) {
+                push_dav_dir_response(&mut xml, &dir.rel_path, &dir.name, dir.dir_mtime_ms);
+                if depth != "0" {
+                    for sub_rel in &dir.subdirs {
+                        if let Some(sub) = guard.dirs.get(sub_rel) {
+                            push_dav_dir_response(
+                                &mut xml,
+                                &sub.rel_path,
+                                &sub.name,
+                                sub.dir_mtime_ms,
+                            );
+                        }
+                    }
+                    for f in &dir.files {
+                        let f_rel = if dir.rel_path.is_empty() {
+                            f.name.clone()
+                        } else {
+                            format!("{}/{}", dir.rel_path, f.name)
+                        };
+                        push_dav_file_response(&mut xml, &f_rel, &f.name, f.size, f.mtime_ms);
+                    }
+                }
+                xml.push_str("</D:multistatus>");
+                write_response(
+                    stream,
+                    207,
+                    "application/xml; charset=utf-8",
+                    xml.as_bytes(),
+                    &[("DAV", "1")],
+                );
+            } else if !rel.is_empty() {
+                let parent = parent_rel(&rel);
+                let fname = rel.rsplit('/').next().unwrap_or("");
+                if let Some(pdir) = guard.dirs.get(&parent) {
+                    if let Some(f) = pdir.files.iter().find(|x| x.name == fname) {
+                        push_dav_file_response(&mut xml, &rel, &f.name, f.size, f.mtime_ms);
+                        xml.push_str("</D:multistatus>");
+                        return write_response(
+                            stream,
+                            207,
+                            "application/xml; charset=utf-8",
+                            xml.as_bytes(),
+                            &[("DAV", "1")],
+                        );
+                    }
+                }
+                write_response(stream, 404, "text/plain; charset=utf-8", b"Not Found", &[]);
+            } else {
+                write_response(stream, 404, "text/plain; charset=utf-8", b"Not Found", &[]);
+            }
+        }
+        "GET" | "HEAD" => {
+            let head_only = req.method == "HEAD";
+            if let Ok((_r, abs)) = index.resolve_existing_safe(&rel) {
+                if abs.is_file() {
+                    return serve_file_range(stream, &abs, &req.headers, head_only, false);
+                }
+                if abs.is_dir() {
+                    let mut html = String::with_capacity(1024);
+                    let _ = write!(
+                        html,
+                        "<!doctype html><meta charset=\"utf-8\"><title>Index of /dav/{}</title><h1>Index of /dav/{}</h1><ul>",
+                        escape_xml(&rel),
+                        escape_xml(&rel)
+                    );
+                    if !rel.is_empty() {
+                        let parent = parent_rel(&rel);
+                        let _ = write!(html, "<li><a href=\"{}\">../</a></li>", escape_xml(&dav_href(&parent, true)));
+                    }
+                    if let Ok(guard) = index.data.read() {
+                        if let Some(dir) = guard.dirs.get(&rel) {
+                            for sub_rel in &dir.subdirs {
+                                if let Some(sub) = guard.dirs.get(sub_rel) {
+                                    let _ = write!(
+                                        html,
+                                        "<li><a href=\"{}\">{}/</a></li>",
+                                        escape_xml(&dav_href(&sub.rel_path, true)),
+                                        escape_xml(&sub.name)
+                                    );
+                                }
+                            }
+                            for f in &dir.files {
+                                let f_rel = if dir.rel_path.is_empty() {
+                                    f.name.clone()
+                                } else {
+                                    format!("{}/{}", dir.rel_path, f.name)
+                                };
+                                let _ = write!(
+                                    html,
+                                    "<li><a href=\"{}\">{}</a></li>",
+                                    escape_xml(&dav_href(&f_rel, false)),
+                                    escape_xml(&f.name)
+                                );
+                            }
+                        }
+                    }
+                    html.push_str("</ul>");
+                    return write_response(
+                        stream,
+                        200,
+                        "text/html; charset=utf-8",
+                        if head_only { b"" } else { html.as_bytes() },
+                        &[("DAV", "1")],
+                    );
+                }
+            }
+            write_response(stream, 404, "text/plain; charset=utf-8", b"Not Found", &[]);
+        }
+        _ => {
+            write_response(
+                stream,
+                405,
+                "text/plain; charset=utf-8",
+                b"Method Not Allowed",
+                &[("Allow", "OPTIONS, GET, HEAD, PROPFIND")],
+            );
         }
     }
 }
@@ -1282,8 +1558,10 @@ fn write_response(
     let reason = match code {
         200 => "OK",
         202 => "Accepted",
+        207 => "Multi-Status",
         400 => "Bad Request",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         409 => "Conflict",
         500 => "Internal Server Error",
         503 => "Service Unavailable",

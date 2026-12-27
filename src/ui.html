@@ -2160,6 +2160,14 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
             <option value="30">30s</option>
             <option value="60">60s</option>
           </select>
+          <select id="video-ext-player" aria-label="外部本地播放器" title="用本地播放器直接播放原片（经 /dav/ 直链）">
+            <option value="">外部播…</option>
+            <option value="nplayer">nPlayer</option>
+            <option value="infuse">Infuse</option>
+            <option value="vlc">VLC</option>
+            <option value="senplayer">SenPlayer</option>
+            <option value="copy">复制直链</option>
+          </select>
           <button type="button" id="btn-hand-preview" class="btn hand-btn" title="切换左右手布局（本设备长期记忆）" aria-label="切换左右手模式">✋ 右手</button>
         </div>
       </div>
@@ -4439,25 +4447,20 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
 
     v.addEventListener('error', () => {
       if (reqId !== previewReqSeq) return;
+      if (resolvedMode === 'direct' && meta && (meta.transcode || meta.can_remux)) {
+        toast('原片编码浏览器不直接支持，已自动切换路由硬解');
+        const nextReq = ++previewReqSeq;
+        startVideoPlayback(item, meta, 'hw', '1080p', 0, nextReq);
+        return;
+      }
       clearPreviewStage();
       const fb = document.createElement('div');
       fb.className = 'preview-fallback';
       const txt = document.createElement('div');
       txt.textContent = resolvedMode === 'direct'
-        ? `浏览器无法直接解码原片（.${ext}），可切换为「路由硬解」播放。`
-        : `该视频流播放中断，可尝试切换其他分辨率或切换「直接串流」。`;
+        ? `浏览器无法直接解码原片（.${ext}），可使用上方「外部播」调用 nPlayer/Infuse 播放。`
+        : `该视频流播放中断，可尝试切换其他分辨率或使用「外部播」。`;
       fb.appendChild(txt);
-      if (resolvedMode === 'direct' && meta && (meta.transcode || meta.can_remux)) {
-        const swBtn = document.createElement('button');
-        swBtn.type = 'button';
-        swBtn.className = 'btn primary';
-        swBtn.textContent = '切换路由硬解播放';
-        swBtn.addEventListener('click', () => {
-          const nextReq = ++previewReqSeq;
-          startVideoPlayback(item, meta, 'hw', '1080p', 0, nextReq);
-        });
-        fb.appendChild(swBtn);
-      }
       previewStage.appendChild(fb);
     });
 
@@ -4912,6 +4915,37 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
   previewFoot.addEventListener('pointerdown', () => {
     if (dlgPreview.classList.contains('image-fullscreen')) wakeImageHud(true);
   });
+
+  const videoExtPlayerSel = $('video-ext-player');
+  function buildDavFileUrl(relPath) {
+    const encoded = String(relPath || '').split('/').filter(Boolean).map((s) => encodeURIComponent(s)).join('/');
+    return `${location.origin}/dav/${encoded}`;
+  }
+  if (videoExtPlayerSel) {
+    videoExtPlayerSel.addEventListener('change', () => {
+      const choice = videoExtPlayerSel.value;
+      videoExtPlayerSel.value = '';
+      if (!choice || !activePreviewItem) return;
+      const davUrl = buildDavFileUrl(activePreviewItem.path);
+      if (choice === 'copy') {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(davUrl).then(() => toast('已复制原片 WebDAV 直链')).catch(() => toast(davUrl));
+        } else {
+          toast(davUrl);
+        }
+        return;
+      }
+      let targetUrl = '';
+      if (choice === 'nplayer') targetUrl = `nplayer-${davUrl}`;
+      else if (choice === 'infuse') targetUrl = `infuse://x-callback-url/play?url=${encodeURIComponent(davUrl)}`;
+      else if (choice === 'vlc') targetUrl = `vlc-x-callback://x-callback-url/stream?url=${encodeURIComponent(davUrl)}`;
+      else if (choice === 'senplayer') targetUrl = `senplayer://x-callback-url/play?url=${encodeURIComponent(davUrl)}`;
+      if (targetUrl) {
+        stopActiveMedia(false);
+        window.location.href = targetUrl;
+      }
+    });
+  }
 
   $('btn-prev-media').addEventListener('click', () => stepMedia(-1));
   $('btn-next-media').addEventListener('click', () => stepMedia(1));
