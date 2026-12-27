@@ -252,12 +252,17 @@ impl Transcoder {
         meta: &VideoMeta,
         quality: Quality,
         start_sec: f64,
+        force_swdec: bool,
     ) -> Result<(Vec<String>, &'static str), String> {
         let mut args: Vec<String> = vec![
             "-hide_banner".into(),
             "-loglevel".into(),
             "error".into(),
             "-nostdin".into(),
+            "-fflags".into(),
+            "+genpts+discardcorrupt".into(),
+            "-err_detect".into(),
+            "ignore_err".into(),
         ];
 
         if quality == Quality::Remux {
@@ -298,7 +303,7 @@ impl Transcoder {
         }
 
         let target_h = compute_target_height(meta.height, quality.max_height());
-        let use_full_vaapi_hwdec = self.hw_vaapi && can_vaapi_hwdecode(meta);
+        let use_full_vaapi_hwdec = !force_swdec && self.hw_vaapi && can_vaapi_hwdecode(meta);
 
         let engine = if use_full_vaapi_hwdec {
             args.extend([
@@ -433,7 +438,7 @@ impl Transcoder {
             .as_ref()
             .ok_or_else(|| "ffmpeg not installed".to_string())?;
         let meta = self.probe(rel_path, abs_path);
-        let (mut args, engine) = self.build_ffmpeg_args(abs_path, &meta, quality, start_sec)?;
+        let (mut args, engine) = self.build_ffmpeg_args(abs_path, &meta, quality, start_sec, false)?;
 
         args.extend([
             "-movflags".into(),
@@ -495,14 +500,39 @@ impl Transcoder {
         start_sec: f64,
         sid: &str,
     ) -> Result<(String, String), String> {
+        let meta = self.probe(rel_path, abs_path);
+        match self.start_hls_once(abs_path, &meta, quality, start_sec, sid, false) {
+            Ok(res) => Ok(res),
+            Err(first_err) => {
+                // If full VA-API hwdec failed on a tricky seek point (e.g. non-IDR HEVC/10-bit GOP),
+                // automatically retry with CPU decode + VA-API hardware encode.
+                if self.hw_vaapi && quality != Quality::Remux && can_vaapi_hwdecode(&meta) {
+                    self.start_hls_once(abs_path, &meta, quality, start_sec, sid, true)
+                        .map_err(|_| first_err)
+                } else {
+                    Err(first_err)
+                }
+            }
+        }
+    }
+
+    fn start_hls_once(
+        &self,
+        abs_path: &Path,
+        meta: &VideoMeta,
+        quality: Quality,
+        start_sec: f64,
+        sid: &str,
+        force_swdec: bool,
+    ) -> Result<(String, String), String> {
         let ff = self
             .ffmpeg
             .as_ref()
             .ok_or_else(|| "ffmpeg not installed".to_string())?;
-        let meta = self.probe(rel_path, abs_path);
-        let (mut args, engine) = self.build_ffmpeg_args(abs_path, &meta, quality, start_sec)?;
+        let (mut args, engine) =
+            self.build_ffmpeg_args(abs_path, meta, quality, start_sec, force_swdec)?;
 
-        // Stop any existing HLS session for the same tab sid
+        // Stop any existing HLS session for the same tab sid atomically before spawning
         if !sid.is_empty() {
             self.stop_hls_by_sid(sid);
         }
@@ -519,7 +549,7 @@ impl Transcoder {
             "-f".into(),
             "hls".into(),
             "-hls_time".into(),
-            "3".into(),
+            "2".into(),
             "-hls_list_size".into(),
             "0".into(),
             "-hls_playlist_type".into(),
@@ -574,9 +604,9 @@ impl Transcoder {
             );
         }
 
-        // Wait up to 8 seconds for first segment + playlist to appear
+        // Wait up to 12 seconds for first segment + playlist to appear
         let first_seg = dir.join("seg_0000.ts");
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(12);
         while Instant::now() < deadline {
             if playlist.exists() && first_seg.exists() {
                 return Ok((id, engine.to_string()));

@@ -4253,8 +4253,13 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
   }
 
   function stopRemoteTranscode(useBeacon) {
-    const payload = JSON.stringify({ id: activeHlsId || '', sid: clientSid });
+    // When we know the exact HLS session id, only stop that id so a delayed stop
+    // can never race with and kill a newly started session for the same tab sid.
+    const oldId = activeHlsId || '';
     activeHlsId = '';
+    const payload = oldId
+      ? JSON.stringify({ id: oldId, sid: '' })
+      : JSON.stringify({ id: '', sid: clientSid });
     if (useBeacon && navigator.sendBeacon) {
       try {
         navigator.sendBeacon('/api/video/hls/stop', new Blob([payload], { type: 'application/json' }));
@@ -4345,12 +4350,13 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
   }
 
   async function startVideoPlayback(item, meta, decodeMode, quality, startSec, reqId) {
-    stopActiveMedia(true);
-    clearPreviewStage();
-    previewStage.classList.add('media-dark');
-
     const resolvedMode =
       decodeMode === 'hw' && meta && (meta.transcode || meta.can_remux) ? 'hw' : 'direct';
+    // When starting a new HLS session, do not fire an async /hls/stop that could race with /hls/start;
+    // the server atomically replaces any previous session for the same sid inside /hls/start.
+    stopActiveMedia(!(resolvedMode === 'hw' && canNativeHls));
+    clearPreviewStage();
+    previewStage.classList.add('media-dark');
     const resolvedQ =
       resolvedMode === 'hw'
         ? (meta && meta.transcode ? (quality || '1080p') : 'remux')
@@ -4704,28 +4710,44 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
     hideSeekPreview();
   });
 
+  let hwSeekDebounceTimer = null;
+  let hwPendingSeekTarget = null;
+
   function jumpVideoBy(delta) {
     const v = previewStage.querySelector('video');
-    if (!v || !activePreviewItem) return;
+    if (!activePreviewItem) return;
     if (activeDecodeMode === 'direct') {
+      if (!v) return;
       const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : (activeVideoMeta && activeVideoMeta.duration) || 0;
       const target = Math.max(0, dur > 0 ? Math.min(dur - 0.5, (v.currentTime || 0) + delta) : (v.currentTime || 0) + delta);
       try { v.currentTime = target; } catch {}
       return;
     }
-    // In hw mode, seek locally if target is already inside seekable range; else restart transcode at timestamp
-    const localTarget = (v.currentTime || 0) + delta;
-    if (v.seekable && v.seekable.length > 0 && localTarget >= v.seekable.start(0) && localTarget <= v.seekable.end(v.seekable.length - 1)) {
-      try {
-        v.currentTime = localTarget;
-        return;
-      } catch {}
+    // In hw mode, seek locally if target is already inside seekable range; else debounce remote seek restart
+    if (v && hwPendingSeekTarget === null) {
+      const localTarget = (v.currentTime || 0) + delta;
+      if (v.seekable && v.seekable.length > 0 && localTarget >= v.seekable.start(0) && localTarget <= v.seekable.end(v.seekable.length - 1)) {
+        try {
+          v.currentTime = localTarget;
+          return;
+        } catch {}
+      }
     }
     if (!activeVideoMeta) return;
     const dur = activeVideoMeta.duration || 0;
-    const nextT = Math.max(0, dur > 2 ? Math.min(dur - 2, currentGlobalVideoTime() + delta) : currentGlobalVideoTime() + delta);
-    const reqId = ++previewReqSeq;
-    startVideoPlayback(activePreviewItem, activeVideoMeta, 'hw', activeVideoQuality, nextT, reqId);
+    const baseT = hwPendingSeekTarget !== null ? hwPendingSeekTarget : currentGlobalVideoTime();
+    const nextT = Math.max(0, dur > 2 ? Math.min(dur - 2, baseT + delta) : baseT + delta);
+    hwPendingSeekTarget = nextT;
+    if (dur > 0) updateSeekUi(nextT, dur);
+    clearTimeout(hwSeekDebounceTimer);
+    hwSeekDebounceTimer = setTimeout(() => {
+      const target = hwPendingSeekTarget;
+      hwPendingSeekTarget = null;
+      hwSeekDebounceTimer = null;
+      if (target === null || !dlgPreview.open || !activePreviewItem || !activeVideoMeta) return;
+      const reqId = ++previewReqSeq;
+      startVideoPlayback(activePreviewItem, activeVideoMeta, 'hw', activeVideoQuality, target, reqId);
+    }, 220);
   }
   $('btn-seek-back').addEventListener('click', () => jumpVideoBy(-(prefs.skipStep || 15)));
   $('btn-seek-fwd').addEventListener('click', () => jumpVideoBy(prefs.skipStep || 15));
