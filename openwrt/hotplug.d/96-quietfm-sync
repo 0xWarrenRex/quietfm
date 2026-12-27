@@ -1,0 +1,16 @@
+#!/bin/sh
+[ "$ACTION" = "add" ] || [ "$ACTION" = "remove" ] || exit 0
+mkdir /tmp/quietfm-hotplug.lock 2>/dev/null || exit 0
+(
+    sleep 5
+    rmdir /tmp/quietfm-hotplug.lock 2>/dev/null || true
+    if command -v curl >/dev/null 2>&1; then
+        curl -sS -m 10 -X POST -H 'Content-Type: application/json' \
+            -d '{"mode":"fast","path":"","async":"1"}' \
+            http://127.0.0.1:8090/api/sync >/dev/null 2>&1 || true
+    else
+        wget -qO- --header='Content-Type: application/json' \
+            --post-data='{"mode":"fast","path":"","async":"1"}' \
+            http://127.0.0.1:8090/api/sync >/dev/null 2>&1 || true
+    fi
+) &

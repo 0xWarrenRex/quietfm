@@ -1,0 +1,19 @@
+# Build artifacts & release packages
+/target
+/dist
+*.ipk
+*.tar.gz
+*.sha256
+
+# Local credentials & mirror configs
+.cargo/config.toml
+.env
+.env.*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

@@ -1,0 +1,841 @@
+use std::collections::HashMap;
+use std::fmt::Write as FmtWrite;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use crate::index::{
+    dir_display_name, file_kind, move_path_any_fs, parent_rel, sanitize_rel_path,
+    validate_single_name, FileIndex,
+};
+use crate::json::{escape_json_str, json_string, parse_json};
+
+const UI_HTML: &str = include_str!("ui.html");
+const MAX_CONCURRENT_CONNS: usize = 64;
+const MAX_BODY_BYTES: usize = 64 * 1024;
+
+pub fn serve(bind_addr: &str, index: Arc<FileIndex>, quiet: bool) -> Result<(), String> {
+    let listener = TcpListener::bind(bind_addr)
+        .map_err(|e| format!("failed to bind {}: {}", bind_addr, e))?;
+    if !quiet {
+        eprintln!("quietfm listening on http://{}", bind_addr);
+    }
+    let active = Arc::new(AtomicUsize::new(0));
+
+    for stream in listener.incoming() {
+        let stream = match stream {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        if active.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNS {
+            let _ = write_simple_error(stream, 503, "Too Many Connections");
+            continue;
+        }
+        let idx = Arc::clone(&index);
+        let act = Arc::clone(&active);
+        act.fetch_add(1, Ordering::Relaxed);
+        thread::spawn(move || {
+            let _ = handle_conn(stream, idx);
+            act.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+    Ok(())
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn handle_conn(mut stream: TcpStream, index: Arc<FileIndex>) -> Result<(), ()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_nodelay(true);
+
+    let req = match read_request(&mut stream) {
+        Ok(r) => r,
+        Err(_) => return Ok(()),
+    };
+
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            write_response(
+                &mut stream,
+                200,
+                "text/html; charset=utf-8",
+                UI_HTML.as_bytes(),
+                &[("Cache-Control", "no-cache")],
+            );
+        }
+        ("GET", "/api/status") => handle_status(&mut stream, &index),
+        ("GET", "/api/list") => handle_list(&mut stream, &index, &req.query),
+        ("GET", "/api/search") => handle_search(&mut stream, &index, &req.query),
+        ("GET", "/api/raw") | ("HEAD", "/api/raw") => {
+            handle_raw(&mut stream, &index, &req.query, &req.headers, req.method == "HEAD");
+        }
+        ("POST", "/api/sync") => handle_sync(&mut stream, &index, &req.body),
+        ("POST", "/api/mkdir") => handle_mkdir(&mut stream, &index, &req.body),
+        ("POST", "/api/rename") => handle_rename(&mut stream, &index, &req.body),
+        ("POST", "/api/move") => handle_move(&mut stream, &index, &req.body),
+        ("POST", "/api/delete") => handle_delete(&mut stream, &index, &req.body),
+        _ => write_json_err(&mut stream, 404, "not found"),
+    }
+    Ok(())
+}
+
+fn handle_status(stream: &mut TcpStream, index: &Arc<FileIndex>) {
+    let syncing = index.syncing.load(Ordering::Relaxed);
+    let (
+        ready,
+        dir_count,
+        disk_count,
+        total_files,
+        total_dirs,
+        total_size,
+        root_hash,
+        last_sync_unix,
+        loaded_from_manifest,
+    ) = if let Ok(d) = index.data.read() {
+        let disks = d.dirs.values().filter(|n| n.is_mount).count();
+        if let Some(root) = d.dirs.get("") {
+            (
+                true,
+                d.dirs.len(),
+                disks,
+                root.total_files,
+                root.total_dirs,
+                root.total_size,
+                root.tree_hash.clone(),
+                d.last_sync_unix,
+                d.loaded_from_manifest,
+            )
+        } else {
+            (false, 0, disks, 0, 0, 0, String::new(), d.last_sync_unix, d.loaded_from_manifest)
+        }
+    } else {
+        (false, 0, 0, 0, 0, 0, String::new(), 0, false)
+    };
+
+    let stats = index.last_stats.lock().map(|s| s.clone()).unwrap_or_default();
+    let mut out = String::with_capacity(512);
+    let _ = write!(
+        out,
+        "{{\"ok\":true,\"ready\":{},\"syncing\":{},\"root\":{},\"multi_disk\":{},\"disk_count\":{},\"indexed_dirs\":{},\"total_files\":{},\"total_dirs\":{},\"total_size\":{},\"root_hash\":{},\"last_sync_unix\":{},\"loaded_from_manifest\":{},\"last_sync\":{{\"mode\":{},\"scope\":{},\"scanned_dirs\":{},\"skipped_dirs\":{},\"changed_dirs\":{},\"elapsed_ms\":{},\"manifest_written\":{},\"finished_unix\":{}}}}}",
+        ready,
+        syncing,
+        json_string(&index.root.to_string_lossy()),
+        index.is_multi_disk_container(),
+        disk_count,
+        dir_count,
+        total_files,
+        total_dirs,
+        total_size,
+        json_string(&root_hash),
+        last_sync_unix,
+        loaded_from_manifest,
+        json_string(&stats.mode),
+        json_string(&stats.scope),
+        stats.scanned_dirs,
+        stats.skipped_dirs,
+        stats.changed_dirs,
+        stats.elapsed_ms,
+        stats.manifest_written,
+        stats.finished_unix,
+    );
+    write_json(stream, 200, &out);
+}
+
+fn handle_list(stream: &mut TcpStream, index: &Arc<FileIndex>, query: &HashMap<String, String>) {
+    let raw_path = query.get("path").map(|s| s.as_str()).unwrap_or("");
+    let rel = match sanitize_rel_path(raw_path) {
+        Ok(p) => p,
+        Err(e) => return write_json_err(stream, 400, &e),
+    };
+
+    let guard = match index.data.read() {
+        Ok(g) => g,
+        Err(_) => return write_json_err(stream, 500, "index lock error"),
+    };
+    let node = match guard.dirs.get(&rel) {
+        Some(n) => n,
+        None => {
+            if guard.dirs.is_empty() {
+                return write_json(
+                    stream,
+                    200,
+                    "{\"ok\":true,\"ready\":false,\"syncing\":true,\"items\":[]}",
+                );
+            }
+            return write_json_err(stream, 404, "directory not in index");
+        }
+    };
+
+    let mut out = String::with_capacity(4096);
+    let _ = write!(
+        out,
+        "{{\"ok\":true,\"ready\":true,\"syncing\":{},\"multi_disk_root\":{},\"path\":{},\"parent\":{},\"name\":{},\"is_mount\":{},\"fs_type\":{},\"dir_mtime_ms\":{},\"direct_hash\":{},\"tree_hash\":{},\"direct_files\":{},\"direct_dirs\":{},\"direct_size\":{},\"total_files\":{},\"total_dirs\":{},\"total_size\":{},\"subdirs\":[",
+        index.syncing.load(Ordering::Relaxed),
+        index.is_multi_disk_container() && node.rel_path.is_empty(),
+        json_string(&node.rel_path),
+        json_string(&parent_rel(&node.rel_path)),
+        json_string(&node.name),
+        node.is_mount,
+        json_string(&node.fs_type),
+        node.dir_mtime_ms,
+        json_string(&node.direct_hash),
+        json_string(&node.tree_hash),
+        node.direct_files,
+        node.direct_dirs,
+        node.direct_size,
+        node.total_files,
+        node.total_dirs,
+        node.total_size,
+    );
+
+    let mut first = true;
+    for sub_rel in &node.subdirs {
+        if let Some(sub) = guard.dirs.get(sub_rel) {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push_str("{\"is_dir\":true,\"is_mount\":");
+            out.push_str(if sub.is_mount { "true" } else { "false" });
+            out.push_str(",\"fs_type\":");
+            escape_json_str(&sub.fs_type, &mut out);
+            out.push_str(",\"fs_device\":");
+            escape_json_str(&sub.fs_device, &mut out);
+            out.push_str(",\"name\":");
+            escape_json_str(&sub.name, &mut out);
+            out.push_str(",\"path\":");
+            escape_json_str(&sub.rel_path, &mut out);
+            let _ = write!(
+                out,
+                ",\"size\":{},\"direct_size\":{},\"total_files\":{},\"total_dirs\":{},\"direct_files\":{},\"direct_dirs\":{},\"mtime_ms\":{},\"tree_hash\":{},\"direct_hash\":{}}}",
+                sub.total_size,
+                sub.direct_size,
+                sub.total_files,
+                sub.total_dirs,
+                sub.direct_files,
+                sub.direct_dirs,
+                sub.dir_mtime_ms,
+                json_string(&sub.tree_hash),
+                json_string(&sub.direct_hash),
+            );
+        }
+    }
+
+    out.push_str("],\"files\":[");
+    first = true;
+    for f in &node.files {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        let full_rel = if node.rel_path.is_empty() {
+            f.name.clone()
+        } else {
+            format!("{}/{}", node.rel_path, f.name)
+        };
+        out.push_str("{\"is_dir\":false,\"name\":");
+        escape_json_str(&f.name, &mut out);
+        out.push_str(",\"path\":");
+        escape_json_str(&full_rel, &mut out);
+        let _ = write!(
+            out,
+            ",\"size\":{},\"mtime_ms\":{},\"kind\":{}}}",
+            f.size,
+            f.mtime_ms,
+            json_string(file_kind(&f.name)),
+        );
+    }
+    out.push_str("]}");
+    write_json(stream, 200, &out);
+}
+
+fn handle_search(stream: &mut TcpStream, index: &Arc<FileIndex>, query: &HashMap<String, String>) {
+    let q = query.get("q").map(|s| s.as_str()).unwrap_or("");
+    let kind = query.get("kind").map(|s| s.as_str()).unwrap_or("all");
+    let scope = query.get("path").map(|s| s.as_str()).unwrap_or("");
+    let limit: usize = query
+        .get("limit")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(200)
+        .min(1000);
+
+    let hits = match index.search(q, kind, scope, limit) {
+        Ok(h) => h,
+        Err(e) => return write_json_err(stream, 400, &e),
+    };
+
+    let mut out = String::with_capacity(2048);
+    let _ = write!(
+        out,
+        "{{\"ok\":true,\"query\":{},\"count\":{},\"hits\":[",
+        json_string(q),
+        hits.len()
+    );
+    for (i, h) in hits.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"is_dir\":");
+        out.push_str(if h.is_dir { "true" } else { "false" });
+        out.push_str(",\"is_mount\":");
+        out.push_str(if h.is_mount { "true" } else { "false" });
+        out.push_str(",\"fs_type\":");
+        escape_json_str(&h.fs_type, &mut out);
+        out.push_str(",\"name\":");
+        escape_json_str(&h.name, &mut out);
+        out.push_str(",\"path\":");
+        escape_json_str(&h.rel_path, &mut out);
+        out.push_str(",\"parent\":");
+        escape_json_str(&h.parent_path, &mut out);
+        let _ = write!(
+            out,
+            ",\"size\":{},\"mtime_ms\":{},\"total_files\":{},\"total_dirs\":{},\"tree_hash\":{},\"kind\":{}}}",
+            h.size,
+            h.mtime_ms,
+            h.total_files,
+            h.total_dirs,
+            json_string(&h.tree_hash),
+            json_string(if h.is_dir { "dir" } else { file_kind(&h.name) }),
+        );
+    }
+    out.push_str("]}");
+    write_json(stream, 200, &out);
+}
+
+fn handle_sync(stream: &mut TcpStream, index: &Arc<FileIndex>, body: &[u8]) {
+    let body_str = std::str::from_utf8(body).unwrap_or("");
+    let (mode, scope, async_run) = if let Ok(v) = parse_json(body_str) {
+        (
+            v.get_str("mode").unwrap_or("fast").to_string(),
+            v.get_str("path").unwrap_or("").to_string(),
+            v.get_str("async").map(|s| s == "1").unwrap_or(false),
+        )
+    } else {
+        ("fast".to_string(), String::new(), false)
+    };
+    let deep = mode == "deep";
+
+    if async_run {
+        let idx = Arc::clone(index);
+        thread::spawn(move || {
+            let _ = idx.sync_incremental(deep, &scope);
+        });
+        return write_json(stream, 202, "{\"ok\":true,\"started\":true}");
+    }
+
+    match index.sync_incremental(deep, &scope) {
+        Ok(st) => {
+            let mut out = String::with_capacity(256);
+            let _ = write!(
+                out,
+                "{{\"ok\":true,\"mode\":{},\"scope\":{},\"scanned_dirs\":{},\"skipped_dirs\":{},\"changed_dirs\":{},\"elapsed_ms\":{},\"manifest_written\":{}}}",
+                json_string(&st.mode),
+                json_string(&st.scope),
+                st.scanned_dirs,
+                st.skipped_dirs,
+                st.changed_dirs,
+                st.elapsed_ms,
+                st.manifest_written,
+            );
+            write_json(stream, 200, &out);
+        }
+        Err(e) => write_json_err(stream, 409, &e),
+    }
+}
+
+fn handle_mkdir(stream: &mut TcpStream, index: &Arc<FileIndex>, body: &[u8]) {
+    let body_str = std::str::from_utf8(body).unwrap_or("");
+    let val = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => return write_json_err(stream, 400, &e),
+    };
+    let parent = val.get_str("parent").unwrap_or("");
+    let clean_parent_check = sanitize_rel_path(parent).unwrap_or_default();
+    if index.is_multi_disk_container() && clean_parent_check.is_empty() {
+        return write_json_err(stream, 400, "please open a disk before creating a folder");
+    }
+    let name = match val.get_str("name") {
+        Some(n) => n.trim(),
+        None => return write_json_err(stream, 400, "missing name"),
+    };
+    let (target_rel, target_abs) = match index.resolve_new_child_safe(parent, name) {
+        Ok(x) => x,
+        Err(e) => return write_json_err(stream, 400, &e),
+    };
+    if target_abs.exists() {
+        return write_json_err(stream, 409, "target already exists");
+    }
+    if let Err(e) = fs::create_dir(&target_abs) {
+        return write_json_err(stream, 500, &format!("mkdir failed: {}", e));
+    }
+    let clean_parent = parent_rel(&target_rel);
+    index.refresh_paths_after_mutation(&[clean_parent]);
+    let out = format!("{{\"ok\":true,\"path\":{}}}", json_string(&target_rel));
+    write_json(stream, 200, &out);
+}
+
+fn handle_rename(stream: &mut TcpStream, index: &Arc<FileIndex>, body: &[u8]) {
+    let body_str = std::str::from_utf8(body).unwrap_or("");
+    let val = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => return write_json_err(stream, 400, &e),
+    };
+    let src_raw = match val.get_str("path") {
+        Some(p) => p,
+        None => return write_json_err(stream, 400, "missing path"),
+    };
+    let new_name = match val.get_str("new_name") {
+        Some(n) => n.trim(),
+        None => return write_json_err(stream, 400, "missing new_name"),
+    };
+    if let Err(e) = validate_single_name(new_name) {
+        return write_json_err(stream, 400, &e);
+    }
+    let (src_rel, src_abs) = match index.resolve_existing_safe(src_raw) {
+        Ok(x) => x,
+        Err(e) => return write_json_err(stream, 400, &e),
+    };
+    if index.is_protected_mount(&src_rel, &src_abs) {
+        return write_json_err(stream, 400, "cannot rename a mounted disk root");
+    }
+    let parent = parent_rel(&src_rel);
+    let (dst_rel, dst_abs) = match index.resolve_new_child_safe(&parent, new_name) {
+        Ok(x) => x,
+        Err(e) => return write_json_err(stream, 400, &e),
+    };
+    if dst_abs.exists() {
+        return write_json_err(stream, 409, "destination name already exists");
+    }
+    if let Err(e) = fs::rename(&src_abs, &dst_abs) {
+        return write_json_err(stream, 500, &format!("rename failed: {}", e));
+    }
+    index.refresh_paths_after_mutation(&[parent]);
+    let out = format!("{{\"ok\":true,\"path\":{}}}", json_string(&dst_rel));
+    write_json(stream, 200, &out);
+}
+
+fn handle_move(stream: &mut TcpStream, index: &Arc<FileIndex>, body: &[u8]) {
+    let body_str = std::str::from_utf8(body).unwrap_or("");
+    let val = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => return write_json_err(stream, 400, &e),
+    };
+    let src_raw = match val.get_str("src") {
+        Some(p) => p,
+        None => return write_json_err(stream, 400, "missing src"),
+    };
+    let dst_dir_raw = val.get_str("dst_dir").unwrap_or("");
+
+    let (src_rel, src_abs) = match index.resolve_existing_safe(src_raw) {
+        Ok(x) => x,
+        Err(e) => return write_json_err(stream, 400, &e),
+    };
+    if index.is_protected_mount(&src_rel, &src_abs) {
+        return write_json_err(stream, 400, "cannot move a mounted disk root");
+    }
+    let (dst_dir_rel, dst_dir_abs) = match index.resolve_existing_safe(dst_dir_raw) {
+        Ok(x) => x,
+        Err(e) => return write_json_err(stream, 400, &e),
+    };
+    if index.is_multi_disk_container() && dst_dir_rel.is_empty() {
+        return write_json_err(stream, 400, "cannot move directly into /mnt root; choose a disk folder");
+    }
+    if !dst_dir_abs.is_dir() {
+        return write_json_err(stream, 400, "destination is not a directory");
+    }
+    if src_abs.is_dir()
+        && (dst_dir_rel == src_rel || dst_dir_rel.starts_with(&format!("{}/", src_rel)))
+    {
+        return write_json_err(stream, 400, "cannot move folder into itself");
+    }
+
+    let item_name = dir_display_name(&src_rel);
+    let (dst_rel, dst_abs) = match index.resolve_new_child_safe(&dst_dir_rel, &item_name) {
+        Ok(x) => x,
+        Err(e) => return write_json_err(stream, 400, &e),
+    };
+    if dst_abs.exists() {
+        return write_json_err(stream, 409, "target already exists in destination");
+    }
+    if let Err(e) = move_path_any_fs(&src_abs, &dst_abs) {
+        return write_json_err(stream, 500, &e);
+    }
+
+    let old_parent = parent_rel(&src_rel);
+    index.refresh_paths_after_mutation(&[old_parent, dst_dir_rel]);
+    let out = format!("{{\"ok\":true,\"path\":{}}}", json_string(&dst_rel));
+    write_json(stream, 200, &out);
+}
+
+fn handle_delete(stream: &mut TcpStream, index: &Arc<FileIndex>, body: &[u8]) {
+    let body_str = std::str::from_utf8(body).unwrap_or("");
+    let val = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(e) => return write_json_err(stream, 400, &e),
+    };
+    let path_raw = match val.get_str("path") {
+        Some(p) => p,
+        None => return write_json_err(stream, 400, "missing path"),
+    };
+    let (rel, abs) = match index.resolve_existing_safe(path_raw) {
+        Ok(x) => x,
+        Err(e) => return write_json_err(stream, 400, &e),
+    };
+    if index.is_protected_mount(&rel, &abs) {
+        return write_json_err(stream, 400, "cannot delete a mounted disk root");
+    }
+    let res = if abs.is_dir() {
+        fs::remove_dir_all(&abs)
+    } else {
+        fs::remove_file(&abs)
+    };
+    if let Err(e) = res {
+        return write_json_err(stream, 500, &format!("delete failed: {}", e));
+    }
+    let parent = parent_rel(&rel);
+    index.refresh_paths_after_mutation(&[parent]);
+    write_json(stream, 200, "{\"ok\":true}");
+}
+
+fn handle_raw(
+    stream: &mut TcpStream,
+    index: &Arc<FileIndex>,
+    query: &HashMap<String, String>,
+    headers: &HashMap<String, String>,
+    head_only: bool,
+) {
+    let raw_path = match query.get("path") {
+        Some(p) => p,
+        None => return write_json_err(stream, 400, "missing path"),
+    };
+    let download = query.get("download").map(|s| s == "1").unwrap_or(false);
+    let (_rel, abs) = match index.resolve_existing_safe(raw_path) {
+        Ok(x) => x,
+        Err(e) => return write_json_err(stream, 404, &e),
+    };
+    if !abs.is_file() {
+        return write_json_err(stream, 400, "not a file");
+    }
+    let mut file = match File::open(&abs) {
+        Ok(f) => f,
+        Err(e) => return write_json_err(stream, 500, &e.to_string()),
+    };
+    let total_len = match file.metadata() {
+        Ok(m) => m.len(),
+        Err(e) => return write_json_err(stream, 500, &e.to_string()),
+    };
+
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
+    let mime = mime_for_path(&abs);
+    let filename = abs
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let disp_type = if download { "attachment" } else { "inline" };
+    let disp_val = format!(
+        "{}; filename*=UTF-8''{}",
+        disp_type,
+        percent_encode_uri(&filename)
+    );
+
+    let (status_line, start, end) = if let Some(rng) = headers.get("range") {
+        match parse_range(rng, total_len) {
+            Some((s, e)) => ("HTTP/1.1 206 Partial Content", s, e),
+            None => {
+                let hdr = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    total_len
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                return;
+            }
+        }
+    } else if total_len == 0 {
+        ("HTTP/1.1 200 OK", 0, 0)
+    } else {
+        ("HTTP/1.1 200 OK", 0, total_len - 1)
+    };
+
+    let content_len = if total_len == 0 { 0 } else { end - start + 1 };
+    let mut hdr = String::with_capacity(256);
+    let _ = write!(
+        hdr,
+        "{}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nContent-Disposition: {}\r\nConnection: close\r\n",
+        status_line, mime, content_len, disp_val
+    );
+    if status_line.starts_with("HTTP/1.1 206") {
+        let _ = write!(hdr, "Content-Range: bytes {}-{}/{}\r\n", start, end, total_len);
+    }
+    hdr.push_str("\r\n");
+
+    if stream.write_all(hdr.as_bytes()).is_err() || head_only || content_len == 0 {
+        return;
+    }
+
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return;
+    }
+    let mut buf = [0u8; 65536];
+    let mut remaining = content_len;
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        match file.read(&mut buf[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if stream.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+                remaining -= n as u64;
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn parse_range(header: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let spec = header.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (s_str, e_str) = first.split_once('-')?;
+    if s_str.is_empty() {
+        let suffix: u64 = e_str.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        Some((start, total - 1))
+    } else {
+        let start: u64 = s_str.parse().ok()?;
+        if start >= total {
+            return None;
+        }
+        let end = if e_str.is_empty() {
+            total - 1
+        } else {
+            e_str.parse::<u64>().ok()?.min(total - 1)
+        };
+        if end < start {
+            return None;
+        }
+        Some((start, end))
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, ()> {
+    let mut reader = BufReader::new(stream.try_clone().map_err(|_| ())?);
+    let mut first_line = String::new();
+    if reader.read_line(&mut first_line).map_err(|_| ())? == 0 {
+        return Err(());
+    }
+    let mut parts = first_line.trim().split_whitespace();
+    let method = parts.next().ok_or(())?.to_string();
+    let target = parts.next().ok_or(())?;
+    let (raw_path, raw_query) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
+    let path = percent_decode(raw_path);
+    let mut query = HashMap::new();
+    if let Some(qs) = raw_query {
+        for pair in qs.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            match pair.split_once('=') {
+                Some((k, v)) => {
+                    query.insert(percent_decode(k), percent_decode(v));
+                }
+                None => {
+                    query.insert(percent_decode(pair), String::new());
+                }
+            }
+        }
+    }
+
+    let mut headers = HashMap::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).map_err(|_| ())?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+        if headers.len() > 64 {
+            return Err(());
+        }
+    }
+
+    let content_len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+        .min(MAX_BODY_BYTES);
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
+        reader.read_exact(&mut body).map_err(|_| ())?;
+    }
+
+    Ok(HttpRequest {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    })
+}
+
+fn write_response(
+    stream: &mut TcpStream,
+    code: u16,
+    content_type: &str,
+    body: &[u8],
+    extra: &[(&str, &str)],
+) {
+    let reason = match code {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        404 => "Not Found",
+        409 => "Conflict",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "OK",
+    };
+    let mut hdr = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        code,
+        reason,
+        content_type,
+        body.len()
+    );
+    for (k, v) in extra {
+        let _ = write!(hdr, "{}: {}\r\n", k, v);
+    }
+    hdr.push_str("\r\n");
+    let _ = stream.write_all(hdr.as_bytes());
+    let _ = stream.write_all(body);
+}
+
+fn write_json(stream: &mut TcpStream, code: u16, body: &str) {
+    write_response(
+        stream,
+        code,
+        "application/json; charset=utf-8",
+        body.as_bytes(),
+        &[("Cache-Control", "no-store")],
+    );
+}
+
+fn write_json_err(stream: &mut TcpStream, code: u16, msg: &str) {
+    let body = format!("{{\"ok\":false,\"error\":{}}}", json_string(msg));
+    write_json(stream, code, &body);
+}
+
+fn write_simple_error(mut stream: TcpStream, code: u16, msg: &str) -> std::io::Result<()> {
+    write_response(&mut stream, code, "text/plain; charset=utf-8", msg.as_bytes(), &[]);
+    Ok(())
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                    if let Ok(v) = u8::from_str_radix(hex, 16) {
+                        out.push(v);
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn percent_encode_uri(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn mime_for_path(p: &Path) -> &'static str {
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "wmv" => "video/x-ms-wmv",
+        "flv" => "video/x-flv",
+        "mpg" | "mpeg" => "video/mpeg",
+        "3gp" => "video/3gpp",
+        "ts" => "video/mp2t",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "heic" | "heif" => "image/heic",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
+        "m4a" | "aac" => "audio/mp4",
+        "ogg" | "opus" => "audio/ogg",
+        "pdf" => "application/pdf",
+        "txt" | "md" | "log" | "conf" | "ini" | "yaml" | "yml" | "toml" | "rs" | "py" | "sh"
+        | "csv" => "text/plain; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "xml" => "application/xml; charset=utf-8",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" => "application/javascript; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
