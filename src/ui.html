@@ -509,6 +509,51 @@ tbody th {
   font-size: 1.08em;
 }
 
+.vthumb-box {
+  position: relative;
+  flex-shrink: 0;
+  inline-size: 64px;
+  block-size: 36px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--surface-alt) 85%, #000);
+  border: 1px solid var(--border);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.vthumb-box img {
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: cover;
+  display: block;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+.vthumb-box img.loaded {
+  opacity: 1;
+}
+
+.vthumb-box.fallback {
+  font-size: 1.05em;
+  background: var(--surface-alt);
+}
+
+.vthumb-play {
+  position: absolute;
+  inset-block-end: 2px;
+  inset-inline-end: 3px;
+  font-size: 0.56rem;
+  line-height: 1;
+  color: #fff;
+  background: rgb(0 0 0 / 0.62);
+  padding: 2px 4px;
+  border-radius: 3px;
+  pointer-events: none;
+}
+
 .item-name {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1097,16 +1142,64 @@ dialog::backdrop {
   display: flex;
   align-items: center;
   gap: 8px;
+  padding: 2px 2px 0;
 }
 
 .video-seek-row[hidden] {
   display: none;
 }
 
-.video-seek-slider {
+.seek-slider-wrap {
+  position: relative;
   flex: 1;
   min-inline-size: 120px;
+  display: flex;
+  align-items: center;
+}
+
+.video-seek-slider {
+  inline-size: 100%;
   cursor: pointer;
+  margin: 0;
+}
+
+.seek-preview-pop {
+  position: absolute;
+  inset-block-end: calc(100% + 12px);
+  inset-inline-start: var(--pop-left, 50%);
+  transform: translateX(-50%);
+  z-index: 25;
+  pointer-events: none;
+  inline-size: 168px;
+  background: #0b0e14;
+  border: 1px solid rgb(255 255 255 / 0.24);
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow: 0 10px 28px rgb(0 0 0 / 0.52);
+  display: flex;
+  flex-direction: column;
+}
+
+.seek-preview-pop[hidden] {
+  display: none;
+}
+
+.seek-preview-pop img {
+  inline-size: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  display: block;
+  background: #111622;
+}
+
+.seek-preview-time {
+  text-align: center;
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: #f8fafc;
+  padding: 3px 6px;
+  font-variant-numeric: tabular-nums;
+  background: rgb(0 0 0 / 0.78);
 }
 
 .video-time-label {
@@ -1421,6 +1514,15 @@ dialog::backdrop {
     display: none;
   }
 
+  .vthumb-box {
+    inline-size: 72px;
+    block-size: 42px;
+  }
+
+  tbody tr.has-vthumb td.col-size {
+    padding-inline-start: 90px;
+  }
+
   /* Left-hand mode on mobile: move ⋯ action button to left edge */
   :root[data-hand="left"] tbody tr {
     grid-template-columns: auto auto minmax(0, 1fr);
@@ -1439,6 +1541,9 @@ dialog::backdrop {
     grid-column: 2;
     grid-row: 2;
     padding: 2px 6px 10px 30px;
+  }
+  :root[data-hand="left"] tbody tr.has-vthumb td.col-size {
+    padding-inline-start: 86px;
   }
   :root[data-hand="left"] tbody td.col-mtime {
     grid-column: 3;
@@ -1621,24 +1726,30 @@ dialog::backdrop {
           <span id="video-engine-tag" class="hash-tag m-hide"></span>
         </div>
         <div class="video-q-group">
-          <span aria-hidden="true" title="按住视频画面时的加速倍速">⚡</span>
-          <select id="video-boost-rate" aria-label="长按画面加速倍速" title="按住视频画面时的加速倍速（非正常播放速度）">
-            <option value="1.25">1.25×</option>
-            <option value="1.5" selected>1.5×</option>
-            <option value="2">2.0×</option>
-            <option value="2.5">2.5×</option>
-            <option value="3">3.0×</option>
+          <span aria-hidden="true" title="快进/快退与长按画面连续跳转步长">⏩</span>
+          <select id="video-skip-step" aria-label="跳转时间步长" title="快进/快退与长按画面的跳转步长">
+            <option value="5">5s</option>
+            <option value="10">10s</option>
+            <option value="15" selected>15s</option>
+            <option value="30">30s</option>
+            <option value="60">60s</option>
           </select>
           <button type="button" id="btn-hand-preview" class="btn hand-btn" title="切换左右手布局（本设备长期记忆）" aria-label="切换左右手模式">✋ 右手</button>
         </div>
       </div>
     </div>
     <div id="preview-stage" class="preview-stage">
-      <div id="boost-indicator" class="boost-indicator" hidden>⚡ 1.5× »</div>
+      <div id="boost-indicator" class="boost-indicator" hidden>⏩ +15s</div>
     </div>
     <div id="video-seek-row" class="video-seek-row" hidden>
       <span id="video-time-cur" class="video-time-label">00:00</span>
-      <input id="video-seek-slider" class="video-seek-slider" type="range" min="0" max="100" step="1" value="0" aria-label="视频进度跳转">
+      <div class="seek-slider-wrap">
+        <div id="seek-preview-pop" class="seek-preview-pop" hidden>
+          <img id="seek-preview-img" alt="">
+          <span id="seek-preview-time" class="seek-preview-time">00:00</span>
+        </div>
+        <input id="video-seek-slider" class="video-seek-slider" type="range" min="0" max="100" step="1" value="0" aria-label="视频进度跳转">
+      </div>
       <span id="video-time-dur" class="video-time-label">00:00</span>
     </div>
     <div id="preview-foot" class="preview-foot" hidden>
@@ -1654,10 +1765,10 @@ dialog::backdrop {
       <div id="video-skip-btns" class="video-skip-group" hidden>
         <button type="button" id="btn-seek-back" class="btn-ico" aria-label="快退 15 秒" title="快退 15 秒">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
-          <span>15</span>
+          <span id="lbl-skip-back">15</span>
         </button>
         <button type="button" id="btn-seek-fwd" class="btn-ico" aria-label="快进 15 秒" title="快进 15 秒">
-          <span>15</span>
+          <span id="lbl-skip-fwd">15</span>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
         </button>
       </div>
@@ -1703,25 +1814,29 @@ dialog::backdrop {
   const videoDecodeSel = $('video-decode-mode');
   const videoQualityWrap = $('video-quality-wrap');
   const videoQualitySel = $('video-quality');
-  const videoBoostSel = $('video-boost-rate');
+  const videoSkipStepSel = $('video-skip-step');
   const videoEngineTag = $('video-engine-tag');
   const videoSeekRow = $('video-seek-row');
   const videoSkipBtns = $('video-skip-btns');
   const videoSeekSlider = $('video-seek-slider');
+  const seekPreviewPop = $('seek-preview-pop');
+  const seekPreviewImg = $('seek-preview-img');
+  const seekPreviewTime = $('seek-preview-time');
   const videoTimeCur = $('video-time-cur');
   const videoTimeDur = $('video-time-dur');
   const btnHandTop = $('btn-hand-top');
   const btnHandPreview = $('btn-hand-preview');
+  const lblSkipBack = $('lbl-skip-back');
+  const lblSkipFwd = $('lbl-skip-fwd');
 
   const PREFS_KEY = 'quietfm_prefs_v1';
-  const SKIP_STEP_SEC = 15;
   const prefs = (() => {
-    const def = { hand: 'right', boostRate: 1.5, previewY: 0 };
+    const def = { hand: 'right', skipStep: 15, previewY: 0 };
     try {
       const raw = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
       if (raw && (raw.hand === 'left' || raw.hand === 'right')) def.hand = raw.hand;
-      const br = Number(raw && raw.boostRate);
-      if (Number.isFinite(br) && br >= 1.1 && br <= 4) def.boostRate = br;
+      const ss = Number(raw && raw.skipStep);
+      if (Number.isFinite(ss) && ss >= 5 && ss <= 120) def.skipStep = ss;
       const py = Number(raw && raw.previewY);
       if (Number.isFinite(py)) def.previewY = py;
     } catch {}
@@ -1730,6 +1845,17 @@ dialog::backdrop {
 
   function savePrefs() {
     try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch {}
+  }
+
+  function applySkipStepUi() {
+    const s = prefs.skipStep || 15;
+    videoSkipStepSel.value = String(s);
+    lblSkipBack.textContent = String(s);
+    lblSkipFwd.textContent = String(s);
+    $('btn-seek-back').setAttribute('aria-label', `快退 ${s} 秒`);
+    $('btn-seek-back').title = `快退 ${s} 秒`;
+    $('btn-seek-fwd').setAttribute('aria-label', `快进 ${s} 秒`);
+    $('btn-seek-fwd').title = `快进 ${s} 秒`;
   }
 
   function applyHandedness() {
@@ -1757,16 +1883,79 @@ dialog::backdrop {
 
   btnHandTop.addEventListener('click', toggleHandedness);
   btnHandPreview.addEventListener('click', toggleHandedness);
-  videoBoostSel.value = String(prefs.boostRate);
-  videoBoostSel.addEventListener('change', () => {
-    const v = Number(videoBoostSel.value);
-    if (Number.isFinite(v) && v >= 1.1 && v <= 4) {
-      prefs.boostRate = v;
+  videoSkipStepSel.addEventListener('change', () => {
+    const v = Number(videoSkipStepSel.value);
+    if (Number.isFinite(v) && v >= 5 && v <= 120) {
+      prefs.skipStep = v;
       savePrefs();
-      showToast(`长按画面加速倍速已设为 ${v}×（已记忆）`);
+      applySkipStepUi();
+      showToast(`快进与长按跳转步长已设为 ${v} 秒（已记忆）`);
     }
   });
   applyHandedness();
+  applySkipStepUi();
+
+  // Lazy thumbnail observer (only loads videos visible in viewport to keep disks quiet)
+  const thumbObserver = typeof IntersectionObserver !== 'undefined'
+    ? new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const img = entry.target;
+          thumbObserver.unobserve(img);
+          if (img.dataset.thumbSrc && !img.src) {
+            img.src = img.dataset.thumbSrc;
+          }
+        }
+      }, { rootMargin: '140px 0px' })
+    : null;
+
+  // Seek-bar live frame preview helper (throttled + in-memory cache)
+  const seekFrameCache = new Map();
+  let seekPreviewTimer = null;
+  let seekPreviewReqSeq = 0;
+  let lastSeekBucketKey = '';
+
+  function hideSeekPreview() {
+    clearTimeout(seekPreviewTimer);
+    seekPreviewTimer = null;
+    seekPreviewReqSeq++;
+    lastSeekBucketKey = '';
+    seekPreviewPop.hidden = true;
+  }
+
+  function showSeekPreviewAt(sec, dur) {
+    if (!activePreviewItem || !dur || dur <= 0) return;
+    const clamped = Math.max(0, Math.min(dur, sec));
+    const pct = Math.max(16, Math.min(84, (clamped / dur) * 100));
+    seekPreviewPop.style.setProperty('--pop-left', `${pct.toFixed(1)}%`);
+    seekPreviewTime.textContent = fmtDuration(clamped);
+    seekPreviewPop.hidden = false;
+
+    const bucket = dur > 1800 ? 5 : dur > 300 ? 3 : 1;
+    const qSec = Math.floor(clamped / bucket) * bucket;
+    const key = `${activePreviewItem.path}|${qSec}`;
+    if (key === lastSeekBucketKey) return;
+    lastSeekBucketKey = key;
+
+    const url = `/api/video/frame?path=${encodeURIComponent(activePreviewItem.path)}&t=${qSec}&w=240`;
+    if (seekFrameCache.has(key)) {
+      seekPreviewImg.src = seekFrameCache.get(key);
+      return;
+    }
+    const mySeq = ++seekPreviewReqSeq;
+    clearTimeout(seekPreviewTimer);
+    seekPreviewTimer = setTimeout(() => {
+      const loader = new Image();
+      loader.onload = () => {
+        if (seekFrameCache.size > 48) seekFrameCache.clear();
+        seekFrameCache.set(key, url);
+        if (mySeq === seekPreviewReqSeq && !seekPreviewPop.hidden) {
+          seekPreviewImg.src = url;
+        }
+      };
+      loader.src = url;
+    }, 150);
+  }
 
   // Draggable vertical repositioning of preview dialog
   let dragActive = false;
@@ -1808,49 +1997,83 @@ dialog::backdrop {
     savePrefs();
   });
 
-  // Press-and-hold on video surface to temporarily boost forward (restores normal rate on release)
+  // Press-and-hold on video surface: continuous step jump (default 15s, right half = +step, left half = -step)
   let holdTimer = null;
-  let holdBoosting = false;
-  let holdSavedRate = 1;
+  let holdRepeatTimer = null;
+  let holdJumping = false;
+  let holdDir = 1;
+  let holdAccumDelta = 0;
+  let holdTargetSec = 0;
   let holdStartX = 0;
   let holdStartY = 0;
   let suppressVideoClickUntil = 0;
 
-  function stopHoldBoost() {
+  function activeVideoDuration() {
+    const v = previewStage.querySelector('video');
+    if (v && Number.isFinite(v.duration) && v.duration > 0 && activeDecodeMode === 'direct') {
+      return v.duration;
+    }
+    return (activeVideoMeta && activeVideoMeta.duration) || 0;
+  }
+
+  function stepHoldJump() {
+    const v = previewStage.querySelector('video');
+    if (!v || !dlgPreview.open) return;
+    const step = prefs.skipStep || 15;
+    const dur = activeVideoDuration();
+    holdAccumDelta += holdDir * step;
+    const baseNext = holdTargetSec + holdDir * step;
+    holdTargetSec = Math.max(0, dur > 1 ? Math.min(dur - 1, baseNext) : baseNext);
+
+    const arrow = holdDir > 0 ? '⏩' : '⏪';
+    const sign = holdAccumDelta > 0 ? '+' : '';
+    boostIndicator.textContent = `${arrow} ${sign}${holdAccumDelta}s · ${fmtDuration(holdTargetSec)}`;
+    boostIndicator.hidden = false;
+
+    if (activeDecodeMode === 'direct') {
+      try { v.currentTime = holdTargetSec; } catch {}
+      if (dur > 0) updateSeekUi(holdTargetSec, dur);
+    } else if (dur > 0) {
+      updateSeekUi(holdTargetSec, dur);
+      showSeekPreviewAt(holdTargetSec, dur);
+    }
+  }
+
+  function stopHoldJump() {
     clearTimeout(holdTimer);
+    clearInterval(holdRepeatTimer);
     holdTimer = null;
-    if (holdBoosting) {
-      const v = previewStage.querySelector('video');
-      if (v) {
-        try { v.playbackRate = holdSavedRate || 1; } catch {}
-      }
-      holdBoosting = false;
+    holdRepeatTimer = null;
+    if (holdJumping) {
+      const target = holdTargetSec;
+      const wasHw = activeDecodeMode === 'hw';
+      holdJumping = false;
       suppressVideoClickUntil = Date.now() + 280;
+      hideSeekPreview();
+      if (wasHw && activePreviewItem && activeVideoMeta) {
+        const reqId = ++previewReqSeq;
+        startVideoPlayback(activePreviewItem, activeVideoMeta, 'hw', activeVideoQuality, target, reqId);
+      }
     }
     boostIndicator.hidden = true;
   }
 
-  function armHoldBoost(videoEl, clientX, clientY) {
-    stopHoldBoost();
+  function armHoldJump(videoEl, clientX, clientY) {
+    stopHoldJump();
     const r = videoEl.getBoundingClientRect();
     // Leave bottom 22% untouched for native video controls/scrubber
     if (r.height > 80 && clientY > r.top + r.height * 0.78) return;
     holdStartX = clientX;
     holdStartY = clientY;
+    holdDir = clientX >= r.left + r.width / 2 ? 1 : -1;
     holdTimer = setTimeout(() => {
       const v = previewStage.querySelector('video');
       if (!v || !dlgPreview.open) return;
-      holdSavedRate = Number.isFinite(v.playbackRate) && v.playbackRate > 0 ? v.playbackRate : 1;
-      holdBoosting = true;
-      try {
-        v.playbackRate = prefs.boostRate;
-        if (v.paused) {
-          const p = v.play();
-          if (p && typeof p.catch === 'function') p.catch(() => {});
-        }
-      } catch {}
-      boostIndicator.textContent = `⚡ ${prefs.boostRate}× »`;
-      boostIndicator.hidden = false;
+      holdJumping = true;
+      holdAccumDelta = 0;
+      holdTargetSec = currentGlobalVideoTime();
+      stepHoldJump();
+      holdRepeatTimer = setInterval(stepHoldJump, 550);
     }, 220);
   }
 
@@ -1858,18 +2081,18 @@ dialog::backdrop {
     if (e.button !== undefined && e.button !== 0) return;
     const v = previewStage.querySelector('video');
     if (!v || !v.contains(e.target)) return;
-    armHoldBoost(v, e.clientX, e.clientY);
+    armHoldJump(v, e.clientX, e.clientY);
   });
   previewStage.addEventListener('pointermove', (e) => {
-    if (!holdTimer && !holdBoosting) return;
-    if (!holdBoosting && Math.hypot(e.clientX - holdStartX, e.clientY - holdStartY) > 16) {
+    if (!holdTimer && !holdJumping) return;
+    if (!holdJumping && Math.hypot(e.clientX - holdStartX, e.clientY - holdStartY) > 16) {
       clearTimeout(holdTimer);
       holdTimer = null;
     }
   });
-  previewStage.addEventListener('pointerup', stopHoldBoost);
-  previewStage.addEventListener('pointercancel', stopHoldBoost);
-  previewStage.addEventListener('pointerleave', stopHoldBoost);
+  previewStage.addEventListener('pointerup', stopHoldJump);
+  previewStage.addEventListener('pointercancel', stopHoldJump);
+  previewStage.addEventListener('pointerleave', stopHoldJump);
   previewStage.addEventListener('contextmenu', (e) => {
     if (previewStage.querySelector('video')) e.preventDefault();
   });
@@ -1879,10 +2102,11 @@ dialog::backdrop {
       e.stopPropagation();
     }
   }, true);
-  window.addEventListener('blur', stopHoldBoost);
+  window.addEventListener('blur', stopHoldJump);
 
   function clearPreviewStage() {
-    stopHoldBoost();
+    stopHoldJump();
+    hideSeekPreview();
     for (const ch of [...previewStage.childNodes]) {
       if (ch !== boostIndicator) ch.remove();
     }
@@ -2297,15 +2521,47 @@ dialog::backdrop {
     const nameBtn = document.createElement('button');
     nameBtn.type = 'button';
     nameBtn.className = 'item-btn';
-    const iconSpan = document.createElement('span');
-    iconSpan.className = 'item-icon';
-    iconSpan.setAttribute('aria-hidden', 'true');
-    iconSpan.textContent = item.is_mount ? '💾' : kindIcon(kind);
+    const isVideoThumb = !item.is_dir && kind === 'video' && getExt(item.name) !== 'iso';
+    let leadEl;
+    if (isVideoThumb) {
+      tr.classList.add('has-vthumb');
+      const box = document.createElement('span');
+      box.className = 'vthumb-box';
+      const img = document.createElement('img');
+      img.alt = '';
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      const thumbUrl = `/api/video/thumb?path=${encodeURIComponent(item.path)}&m=${item.mtime_ms || 0}`;
+      img.addEventListener('load', () => img.classList.add('loaded'));
+      img.addEventListener('error', () => {
+        box.replaceChildren();
+        box.classList.add('fallback');
+        box.textContent = '🎬';
+      });
+      if (thumbObserver) {
+        img.dataset.thumbSrc = thumbUrl;
+        thumbObserver.observe(img);
+      } else {
+        img.src = thumbUrl;
+      }
+      const playDot = document.createElement('span');
+      playDot.className = 'vthumb-play';
+      playDot.setAttribute('aria-hidden', 'true');
+      playDot.textContent = '▶';
+      box.append(img, playDot);
+      leadEl = box;
+    } else {
+      const iconSpan = document.createElement('span');
+      iconSpan.className = 'item-icon';
+      iconSpan.setAttribute('aria-hidden', 'true');
+      iconSpan.textContent = item.is_mount ? '💾' : kindIcon(kind);
+      leadEl = iconSpan;
+    }
     const nameSpan = document.createElement('span');
     nameSpan.className = 'item-name';
     nameSpan.textContent = item.name;
     nameSpan.title = item.path;
-    nameBtn.append(iconSpan, nameSpan);
+    nameBtn.append(leadEl, nameSpan);
     if (item.is_mount) {
       const mTag = document.createElement('span');
       mTag.className = 'hash-tag';
@@ -2889,12 +3145,12 @@ dialog::backdrop {
     refreshVideoModeBadge(meta, resolvedMode);
 
     const dur = meta && meta.duration ? meta.duration : 0;
-    const showCustomSeek = resolvedMode === 'hw' && dur > 0;
+    const showCustomSeek = dur > 0;
     videoSeekRow.hidden = !showCustomSeek;
     videoSkipBtns.hidden = false;
     updatePreviewFootVisibility();
     if (showCustomSeek) {
-      updateSeekUi(activeVideoOffset, dur);
+      updateSeekUi(resolvedMode === 'direct' ? (startSec || 0) : activeVideoOffset, dur);
     }
 
     const ext = getExt(item.name);
@@ -2945,17 +3201,29 @@ dialog::backdrop {
     v.preload = 'auto';
     v.src = srcUrl;
 
-    if (resolvedMode === 'direct' && startSec > 1) {
+    if (resolvedMode === 'direct') {
       v.addEventListener('loadedmetadata', () => {
-        try { v.currentTime = startSec; } catch {}
+        const realDur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : dur;
+        if (realDur > 0) {
+          if (activeVideoMeta && (!activeVideoMeta.duration || activeVideoMeta.duration <= 0)) {
+            activeVideoMeta.duration = realDur;
+          }
+          videoSeekRow.hidden = false;
+          updateSeekUi(startSec > 1 ? startSec : (v.currentTime || 0), realDur);
+        }
+        if (startSec > 1) {
+          try { v.currentTime = startSec; } catch {}
+        }
       }, { once: true });
     }
 
-    if (showCustomSeek) {
-      v.addEventListener('timeupdate', () => {
-        updateSeekUi(activeVideoOffset + (v.currentTime || 0), dur);
-      });
-    }
+    v.addEventListener('timeupdate', () => {
+      const d = activeVideoDuration();
+      if (d > 0) {
+        const cur = resolvedMode === 'direct' ? (v.currentTime || 0) : activeVideoOffset + (v.currentTime || 0);
+        updateSeekUi(cur, d);
+      }
+    });
 
     v.addEventListener('error', () => {
       if (reqId !== previewReqSeq) return;
@@ -3099,17 +3367,44 @@ dialog::backdrop {
     startVideoPlayback(activePreviewItem, activeVideoMeta, 'hw', newQ, keepT, reqId);
   });
 
-  videoSeekSlider.addEventListener('pointerdown', () => { seekDragging = true; });
+  videoSeekSlider.addEventListener('pointerdown', () => {
+    seekDragging = true;
+    const dur = activeVideoDuration();
+    if (dur > 0) showSeekPreviewAt(Number(videoSeekSlider.value), dur);
+  });
   videoSeekSlider.addEventListener('input', () => {
     seekDragging = true;
-    videoTimeCur.textContent = fmtDuration(Number(videoSeekSlider.value));
+    const val = Number(videoSeekSlider.value);
+    videoTimeCur.textContent = fmtDuration(val);
+    const dur = activeVideoDuration();
+    if (dur > 0) showSeekPreviewAt(val, dur);
   });
-  videoSeekSlider.addEventListener('change', () => {
+  function commitSliderSeek() {
     seekDragging = false;
-    if (!activePreviewItem || !activeVideoMeta || activeDecodeMode === 'direct') return;
+    hideSeekPreview();
+    if (!activePreviewItem) return;
     const targetSec = Number(videoSeekSlider.value);
+    const v = previewStage.querySelector('video');
+    if (activeDecodeMode === 'direct') {
+      if (v) {
+        try { v.currentTime = targetSec; } catch {}
+      }
+      return;
+    }
+    if (!activeVideoMeta) return;
+    if (v && v.seekable && v.seekable.length > 0) {
+      const localTarget = targetSec - activeVideoOffset;
+      if (localTarget >= v.seekable.start(0) && localTarget <= v.seekable.end(v.seekable.length - 1)) {
+        try { v.currentTime = localTarget; return; } catch {}
+      }
+    }
     const reqId = ++previewReqSeq;
     startVideoPlayback(activePreviewItem, activeVideoMeta, 'hw', activeVideoQuality, targetSec, reqId);
+  }
+  videoSeekSlider.addEventListener('change', commitSliderSeek);
+  videoSeekSlider.addEventListener('pointercancel', () => {
+    seekDragging = false;
+    hideSeekPreview();
   });
 
   function jumpVideoBy(delta) {
@@ -3135,8 +3430,8 @@ dialog::backdrop {
     const reqId = ++previewReqSeq;
     startVideoPlayback(activePreviewItem, activeVideoMeta, 'hw', activeVideoQuality, nextT, reqId);
   }
-  $('btn-seek-back').addEventListener('click', () => jumpVideoBy(-SKIP_STEP_SEC));
-  $('btn-seek-fwd').addEventListener('click', () => jumpVideoBy(SKIP_STEP_SEC));
+  $('btn-seek-back').addEventListener('click', () => jumpVideoBy(-(prefs.skipStep || 15)));
+  $('btn-seek-fwd').addEventListener('click', () => jumpVideoBy(prefs.skipStep || 15));
 
   window.addEventListener('pagehide', () => {
     if (activeHlsId || dlgPreview.open) stopRemoteTranscode(true);

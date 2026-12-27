@@ -63,6 +63,11 @@ fn main() {
         }
     }
 
+    let thumb_dir = manifest
+        .parent()
+        .map(|p| p.join("thumbs"))
+        .unwrap_or_else(|| PathBuf::from("/root/quietfm/thumbs"));
+
     let idx = match FileIndex::new(root, manifest) {
         Ok(i) => i,
         Err(e) => {
@@ -71,7 +76,7 @@ fn main() {
         }
     };
 
-    let transcoder = Transcoder::detect(ffmpeg_path, ffprobe_path);
+    let transcoder = Transcoder::detect(ffmpeg_path, ffprobe_path, thumb_dir);
 
     // Only touch the disk on startup if no manifest exists yet (or explicitly requested).
     if !idx.has_data() || sync_on_start {

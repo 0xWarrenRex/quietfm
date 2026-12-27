@@ -4,15 +4,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::index::unix_now;
+use crate::sha256::Sha256;
 
 const HLS_BASE_DIR: &str = "/tmp/quietfm-hls";
 const HLS_IDLE_TIMEOUT_SECS: u64 = 90;
 const MAX_PROBE_CACHE: usize = 256;
+const MAX_FRAME_CACHE: usize = 64;
+const MAX_THUMB_CONCURRENCY: usize = 2;
 const MAX_HLS_SESSIONS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,14 +111,21 @@ pub struct Transcoder {
     pub hw_vaapi: bool,
     pub has_x264: bool,
     vaapi_device: String,
+    thumb_dir: PathBuf,
     probe_cache: Mutex<HashMap<(String, i64), VideoMeta>>,
+    frame_cache: Mutex<HashMap<String, Vec<u8>>>,
+    thumb_sem: (Mutex<usize>, Condvar),
     hls_sessions: Mutex<HashMap<String, HlsSession>>,
     active_streams: Mutex<HashMap<String, StreamSlot>>,
     seq: AtomicU64,
 }
 
 impl Transcoder {
-    pub fn detect(ffmpeg_override: Option<PathBuf>, ffprobe_override: Option<PathBuf>) -> Arc<Self> {
+    pub fn detect(
+        ffmpeg_override: Option<PathBuf>,
+        ffprobe_override: Option<PathBuf>,
+        thumb_dir: PathBuf,
+    ) -> Arc<Self> {
         let ffmpeg = find_tool(
             ffmpeg_override,
             "QUIETFM_FFMPEG",
@@ -147,7 +157,10 @@ impl Transcoder {
             hw_vaapi,
             has_x264,
             vaapi_device,
+            thumb_dir,
             probe_cache: Mutex::new(HashMap::new()),
+            frame_cache: Mutex::new(HashMap::new()),
+            thumb_sem: (Mutex::new(0), Condvar::new()),
             hls_sessions: Mutex::new(HashMap::new()),
             active_streams: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(1),
@@ -626,6 +639,109 @@ impl Transcoder {
         }
     }
 
+    pub fn read_cached_thumb(&self, rel_path: &str, size: u64, mtime_ms: i64) -> Option<Vec<u8>> {
+        let key = thumb_cache_key(rel_path, size, mtime_ms);
+        let cache_path = self.thumb_dir.join(&key[..2]).join(format!("{}.jpg", key));
+        fs::read(&cache_path).ok().filter(|b| !b.is_empty())
+    }
+
+    pub fn get_or_create_thumb(&self, rel_path: &str, abs_path: &Path) -> Result<Vec<u8>, String> {
+        let ff = self
+            .ffmpeg
+            .as_ref()
+            .ok_or_else(|| "ffmpeg not installed".to_string())?;
+        let meta = fs::metadata(abs_path).map_err(|e| e.to_string())?;
+        let size = meta.len();
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        let key = thumb_cache_key(rel_path, size, mtime_ms);
+        let shard = &key[..2];
+        let cache_dir = self.thumb_dir.join(shard);
+        let cache_path = cache_dir.join(format!("{}.jpg", key));
+
+        // Fast path: served straight from router SSD cache without waking HDD
+        if let Ok(bytes) = fs::read(&cache_path) {
+            if !bytes.is_empty() {
+                return Ok(bytes);
+            }
+        }
+
+        let _permit = self.acquire_thumb_permit();
+
+        // Double-check cache after waiting for permit
+        if let Ok(bytes) = fs::read(&cache_path) {
+            if !bytes.is_empty() {
+                return Ok(bytes);
+            }
+        }
+
+        // Grab a frame at 12s to skip black intros; fallback to 0s for short clips
+        let jpg = match extract_jpeg_frame(ff, abs_path, 12, 220, 7) {
+            Ok(b) if b.len() > 256 => b,
+            _ => extract_jpeg_frame(ff, abs_path, 0, 220, 7)?,
+        };
+
+        if fs::create_dir_all(&cache_dir).is_ok() {
+            let tmp = cache_dir.join(format!("{}.tmp.{}", key, self.seq.fetch_add(1, Ordering::Relaxed)));
+            if fs::write(&tmp, &jpg).is_ok() {
+                let _ = fs::rename(&tmp, &cache_path);
+            }
+        }
+        Ok(jpg)
+    }
+
+    pub fn extract_seek_frame(
+        &self,
+        rel_path: &str,
+        abs_path: &Path,
+        sec: u64,
+        width: u32,
+    ) -> Result<Vec<u8>, String> {
+        let ff = self
+            .ffmpeg
+            .as_ref()
+            .ok_or_else(|| "ffmpeg not installed".to_string())?;
+        let w = width.clamp(120, 360) & !1;
+        let cache_key = format!("{}|{}|{}", rel_path, sec, w);
+
+        if let Ok(cache) = self.frame_cache.lock() {
+            if let Some(b) = cache.get(&cache_key) {
+                return Ok(b.clone());
+            }
+        }
+
+        let _permit = self.acquire_thumb_permit();
+        let jpg = match extract_jpeg_frame(ff, abs_path, sec, w, 7) {
+            Ok(b) if b.len() > 256 => b,
+            _ if sec > 0 => extract_jpeg_frame(ff, abs_path, sec.saturating_sub(2), w, 7)?,
+            Err(e) => return Err(e),
+            Ok(b) => b,
+        };
+
+        if let Ok(mut cache) = self.frame_cache.lock() {
+            if cache.len() >= MAX_FRAME_CACHE {
+                cache.clear();
+            }
+            cache.insert(cache_key, jpg.clone());
+        }
+        Ok(jpg)
+    }
+
+    fn acquire_thumb_permit(&self) -> ThumbPermit<'_> {
+        let (lock, cvar) = &self.thumb_sem;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= MAX_THUMB_CONCURRENCY {
+            active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        ThumbPermit { sem: &self.thumb_sem }
+    }
+
     fn reap_idle_hls(&self) {
         let now = Instant::now();
         let expired: Vec<HlsSession> = if let Ok(mut map) = self.hls_sessions.lock() {
@@ -646,6 +762,70 @@ impl Transcoder {
             let _ = fs::remove_dir_all(&sess.dir);
         }
     }
+}
+
+struct ThumbPermit<'a> {
+    sem: &'a (Mutex<usize>, Condvar),
+}
+
+impl<'a> Drop for ThumbPermit<'a> {
+    fn drop(&mut self) {
+        let (lock, cvar) = self.sem;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        cvar.notify_one();
+    }
+}
+
+fn thumb_cache_key(rel_path: &str, size: u64, mtime_ms: i64) -> String {
+    let mut h = Sha256::new();
+    h.update(b"THUMB_V1\0");
+    h.update(rel_path.as_bytes());
+    h.update(b"\0");
+    h.update(&size.to_le_bytes());
+    h.update(&mtime_ms.to_le_bytes());
+    h.finalize_hex()[..24].to_string()
+}
+
+fn extract_jpeg_frame(
+    ffmpeg: &Path,
+    abs_path: &Path,
+    sec: u64,
+    width: u32,
+    qscale: u8,
+) -> Result<Vec<u8>, String> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if sec > 0 {
+        cmd.args(["-ss", &sec.to_string()]);
+    }
+    cmd.arg("-i")
+        .arg(abs_path)
+        .args([
+            "-map",
+            "0:V:0",
+            "-frames:v",
+            "1",
+            "-vf",
+            &format!("scale={}:-2", width),
+            "-q:v",
+            &qscale.to_string(),
+            "-f",
+            "image2",
+            "-vcodec",
+            "mjpeg",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run ffmpeg frame extract: {}", e))?;
+    if out.stdout.is_empty() {
+        return Err("empty frame output".into());
+    }
+    Ok(out.stdout)
 }
 
 pub fn is_4k_resolution(width: u32, height: u32) -> bool {

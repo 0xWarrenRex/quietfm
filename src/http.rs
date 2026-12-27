@@ -107,6 +107,12 @@ fn handle_conn(
             handle_raw(&mut stream, &index, &req.query, &req.headers, req.method == "HEAD");
         }
         ("GET", "/api/video/info") => handle_video_info(&mut stream, &index, &transcoder, &req.query),
+        ("GET", "/api/video/thumb") => {
+            handle_video_thumb(&mut stream, &index, &transcoder, &req.query);
+        }
+        ("GET", "/api/video/frame") => {
+            handle_video_frame(&mut stream, &index, &transcoder, &req.query);
+        }
         ("GET", "/api/video/stream") => {
             handle_video_stream(&mut stream, &index, &transcoder, &req.query);
         }
@@ -689,6 +695,93 @@ fn handle_video_info(
         json_string(&meta.pix_fmt),
     );
     write_json(stream, 200, &out);
+}
+
+fn handle_video_thumb(
+    stream: &mut TcpStream,
+    index: &Arc<FileIndex>,
+    transcoder: &Arc<Transcoder>,
+    query: &HashMap<String, String>,
+) {
+    let raw_path = match query.get("path") {
+        Some(p) => p,
+        None => return write_json_err(stream, 400, "missing path"),
+    };
+    let clean_rel = match sanitize_rel_path(raw_path) {
+        Ok(p) if !p.is_empty() => p,
+        Ok(_) => return write_json_err(stream, 400, "invalid path"),
+        Err(e) => return write_json_err(stream, 400, &e),
+    };
+    // Zero-HDD fast path: check in-memory index + router SSD cache before touching data disk
+    if let Some((size, mtime_ms)) = index.lookup_file_meta(&clean_rel) {
+        if let Some(jpg) = transcoder.read_cached_thumb(&clean_rel, size, mtime_ms) {
+            write_response(
+                stream,
+                200,
+                "image/jpeg",
+                &jpg,
+                &[("Cache-Control", "public, max-age=31536000, immutable")],
+            );
+            return;
+        }
+    }
+    let (rel, abs) = match index.resolve_existing_safe(&clean_rel) {
+        Ok(x) => x,
+        Err(e) => return write_json_err(stream, 404, &e),
+    };
+    if !abs.is_file() {
+        return write_json_err(stream, 400, "not a file");
+    }
+    match transcoder.get_or_create_thumb(&rel, &abs) {
+        Ok(jpg) => write_response(
+            stream,
+            200,
+            "image/jpeg",
+            &jpg,
+            &[("Cache-Control", "public, max-age=31536000, immutable")],
+        ),
+        Err(e) => write_json_err(stream, 503, &e),
+    }
+}
+
+fn handle_video_frame(
+    stream: &mut TcpStream,
+    index: &Arc<FileIndex>,
+    transcoder: &Arc<Transcoder>,
+    query: &HashMap<String, String>,
+) {
+    let raw_path = match query.get("path") {
+        Some(p) => p,
+        None => return write_json_err(stream, 400, "missing path"),
+    };
+    let sec: u64 = query
+        .get("t")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v.floor() as u64)
+        .unwrap_or(0);
+    let width: u32 = query
+        .get("w")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(240);
+
+    let (rel, abs) = match index.resolve_existing_safe(raw_path) {
+        Ok(x) => x,
+        Err(e) => return write_json_err(stream, 404, &e),
+    };
+    if !abs.is_file() {
+        return write_json_err(stream, 400, "not a file");
+    }
+    match transcoder.extract_seek_frame(&rel, &abs, sec, width) {
+        Ok(jpg) => write_response(
+            stream,
+            200,
+            "image/jpeg",
+            &jpg,
+            &[("Cache-Control", "private, max-age=600")],
+        ),
+        Err(e) => write_json_err(stream, 503, &e),
+    }
 }
 
 fn handle_video_stream(

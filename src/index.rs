@@ -117,6 +117,17 @@ impl FileIndex {
         self.data.read().map(|d| !d.dirs.is_empty()).unwrap_or(false)
     }
 
+    pub fn lookup_file_meta(&self, rel_path: &str) -> Option<(u64, i64)> {
+        let parent = parent_rel(rel_path);
+        let name = dir_display_name(rel_path);
+        let guard = self.data.read().ok()?;
+        let node = guard.dirs.get(&parent)?;
+        node.files
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| (f.size, f.mtime_ms))
+    }
+
     pub fn load_manifest(&self) -> Result<bool, String> {
         if !self.manifest_path.exists() {
             return Ok(false);

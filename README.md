@@ -19,7 +19,7 @@ Lightweight, quiet, multi-disk web file manager written in pure Rust with zero t
   - 自动识别挂载点，阻止对任意硬盘根目录执行删除、重命名或移动；跨文件系统移动自动回退安全拷贝+清理。
 - **移动端深度优化 + 直接播视频/看图 · Mobile-First UI & Media Viewer**
   - 移动端自动隐藏数量与 Hash，精简为紧凑双行列表；操作默认折叠为三点按钮（`⋯`），支持**左右手模式切换并长期记忆本设备习惯**。
-  - 点击文件名即可直接播放视频或大图灯箱查看图片：播放窗口支持**上下拖动调位**、**无下载按钮干扰**、**图标化上下集（左手放右侧 / 右手放左侧）**、**默认 15 秒快进/快退**，以及**按住视频画面临时倍速加速（默认 1.5×，松手恢复原速）**。
+  - 点击文件名即可直接播放视频或大图灯箱查看图片：列表视频支持**按需懒加载封面截图（路由 SSD 持久化缓存，命中 0 唤醒机械硬盘）**；播放窗口支持**上下拖动调位**、**拖拽进度条实时画面预览**、**图标化上下集（左手放右侧 / 右手放左侧）**、**默认 15 秒快进/快退**，以及**按住视频画面左右半区连续 15 秒快退/快进跳转**。
 - **实时转封装 / 硬件转码与画质切换 · Real-Time Remux / Transcode & Quality Selector**
   - 自动检测 FFmpeg 与 Intel VA-API 核显硬件加速（支持 `h264_vaapi` + `scale_vaapi` 全硬件链路及 `libx264` 软编兜底）。
   - **智能解码规则**：**4K 以下分辨率默认原分辨率直接串流**（不走路由解压，零路由负载）；**4K 及以上默认路由硬解压缩至 1080p 播放**；播放中随时可一键在「直接串流 / 路由硬解」与 `1080p` / `720p` / `480p` / `原画转封装` 间切换并保持当前进度。
@@ -83,6 +83,8 @@ quietfm [--root DIR] [--bind ADDR:PORT] [--manifest FILE] [--quiet|--verbose] [-
 | `GET /api/search?q=<kw>&kind=<type>&path=<scope>&limit=300` | 纯内存多关键词全盘秒搜（`0` 查盘） |
 | `GET /api/raw?path=<rel>[&download=1]` | 文件流式传输（支持 `Range` 原画拖动）与下载 |
 | `GET /api/video/info?path=<rel>` | 探测视频分辨率、时长、编码及可用硬件转码引擎 |
+| `GET /api/video/thumb?path=<rel>` | 按需提取视频封面缩略图（SSD 持久化缓存，命中 0 查数据盘） |
+| `GET /api/video/frame?path=<rel>&t=<sec>&w=240` | 拖拽进度条实时预览抽帧（内存 LRU 缓存） |
 | `GET /api/video/stream?path=<rel>&q=1080p\|720p\|480p\|remux&t=<sec>` | 实时转码/转封装 fMP4 视频流（零临时文件） |
 | `POST /api/video/hls/start` / `POST /api/video/hls/stop` | 启动/停止内存盘 HLS 转码会话（适配 iPhone/Safari） |
 | `POST /api/sync` | 触发同步：`{"mode":"fast"|"deep","path":"","async":"0"|"1"}` |
