@@ -1156,7 +1156,17 @@ fn handle_video_info(
     }
     let meta = transcoder.probe(&rel, &abs);
     let is_4k = is_4k_resolution(meta.width, meta.height);
-    let default_mode = if is_4k && transcoder.can_transcode() {
+    let ext = abs
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let needs_hw_container = matches!(
+        ext.as_str(),
+        "hevc" | "h265" | "265" | "h264" | "264" | "avi" | "wmv" | "flv" | "f4v" | "rmvb" | "rm"
+            | "vob" | "ts" | "m2ts" | "mts" | "mpg" | "mpeg"
+    );
+    let default_mode = if (is_4k || needs_hw_container) && transcoder.can_transcode() {
         "hw"
     } else {
         "direct"
@@ -1663,7 +1673,9 @@ fn mime_for_path(p: &Path) -> &'static str {
         "flv" => "video/x-flv",
         "mpg" | "mpeg" => "video/mpeg",
         "3gp" => "video/3gpp",
-        "ts" => "video/mp2t",
+        "ts" | "m2ts" | "mts" => "video/mp2t",
+        "hevc" | "h265" | "265" => "video/hevc",
+        "h264" | "264" => "video/h264",
         "jpg" | "jpeg" => "image/jpeg",
         "png" => "image/png",
         "gif" => "image/gif",

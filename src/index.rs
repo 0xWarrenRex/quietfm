@@ -1007,8 +1007,9 @@ pub fn file_kind(name: &str) -> &'static str {
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "mp4" | "mkv" | "avi" | "wmv" | "mov" | "webm" | "flv" | "m4v" | "ts" | "mpg" | "mpeg"
-        | "rmvb" | "3gp" | "iso" => "video",
+        "mp4" | "mkv" | "avi" | "wmv" | "mov" | "webm" | "flv" | "f4v" | "m4v" | "ts"
+        | "m2ts" | "mts" | "mpg" | "mpeg" | "vob" | "rmvb" | "rm" | "3gp" | "ogv" | "iso"
+        | "hevc" | "h265" | "265" | "h264" | "264" => "video",
         "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "svg" | "heic" | "heif" | "avif"
         | "ico" => "image",
         "mp3" | "flac" | "wav" | "aac" | "m4a" | "ogg" | "opus" | "wma" => "audio",
