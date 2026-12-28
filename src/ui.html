@@ -4352,9 +4352,9 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
   async function startVideoPlayback(item, meta, decodeMode, quality, startSec, reqId) {
     const resolvedMode =
       decodeMode === 'hw' && meta && (meta.transcode || meta.can_remux) ? 'hw' : 'direct';
-    // When starting a new HLS session, do not fire an async /hls/stop that could race with /hls/start;
-    // the server atomically replaces any previous session for the same sid inside /hls/start.
-    stopActiveMedia(!(resolvedMode === 'hw' && canNativeHls));
+    // When starting any hw stream (HLS or fMP4), do not fire an async /hls/stop that could race
+    // and kill the new stream; the server atomically replaces any previous session for sid.
+    stopActiveMedia(resolvedMode !== 'hw');
     clearPreviewStage();
     previewStage.classList.add('media-dark');
     const resolvedQ =
@@ -4479,7 +4479,7 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
     const reqId = ++previewReqSeq;
     activePreviewItem = item;
     activeVideoMeta = null;
-    stopActiveMedia(true);
+    stopActiveMedia(item.kind !== 'video');
     clearPreviewStage();
     previewStage.classList.remove('media-dark');
     videoCtrlBar.hidden = true;

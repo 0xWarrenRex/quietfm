@@ -1314,12 +1314,12 @@ fn handle_video_stream(
         return write_json_err(stream, 400, "not a file");
     }
 
-    let (mut child, engine) = match transcoder.spawn_fmp4_stream(&rel, &abs, quality, start_sec, sid)
-    {
-        Ok(x) => x,
-        Err(e) => return write_json_err(stream, 503, &e),
-    };
-    let pid = child.id();
+    let (mut child, mut engine) =
+        match transcoder.spawn_fmp4_stream(&rel, &abs, quality, start_sec, sid, false) {
+            Ok(x) => x,
+            Err(e) => return write_json_err(stream, 503, &e),
+        };
+    let mut pid = child.id();
     let mut stdout = match child.stdout.take() {
         Some(s) => s,
         None => {
@@ -1330,19 +1330,51 @@ fn handle_video_stream(
         }
     };
 
+    let mut buf = [0u8; 32768];
+    let mut first_n = stdout.read(&mut buf).unwrap_or(0);
+    // If full VA-API hwdec exited with 0 bytes on a tricky file/seek point,
+    // automatically retry once with CPU decode + VA-API hardware encode before sending headers.
+    if first_n == 0 && engine == "vaapi" && quality != Quality::Remux {
+        let _ = child.kill();
+        let _ = child.wait();
+        transcoder.finish_stream(sid, pid);
+        if let Ok((mut retry_child, retry_eng)) =
+            transcoder.spawn_fmp4_stream(&rel, &abs, quality, start_sec, sid, true)
+        {
+            let retry_pid = retry_child.id();
+            if let Some(mut retry_out) = retry_child.stdout.take() {
+                first_n = retry_out.read(&mut buf).unwrap_or(0);
+                child = retry_child;
+                pid = retry_pid;
+                engine = retry_eng;
+                stdout = retry_out;
+            } else {
+                let _ = retry_child.kill();
+                let _ = retry_child.wait();
+                transcoder.finish_stream(sid, retry_pid);
+            }
+        }
+    }
+
+    if first_n == 0 {
+        let _ = child.kill();
+        let _ = child.wait();
+        transcoder.finish_stream(sid, pid);
+        return write_json_err(stream, 502, "transcoder produced no output");
+    }
+
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
     let hdr = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nCache-Control: no-store\r\nX-Transcode-Engine: {}\r\nConnection: close\r\n\r\n",
         engine
     );
-    if stream.write_all(hdr.as_bytes()).is_err() {
+    if stream.write_all(hdr.as_bytes()).is_err() || stream.write_all(&buf[..first_n]).is_err() {
         let _ = child.kill();
         let _ = child.wait();
         transcoder.finish_stream(sid, pid);
         return;
     }
 
-    let mut buf = [0u8; 32768];
     loop {
         match stdout.read(&mut buf) {
             Ok(0) => break,

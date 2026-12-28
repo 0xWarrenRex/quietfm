@@ -432,13 +432,15 @@ impl Transcoder {
         quality: Quality,
         start_sec: f64,
         sid: &str,
+        force_swdec: bool,
     ) -> Result<(Child, &'static str), String> {
         let ff = self
             .ffmpeg
             .as_ref()
             .ok_or_else(|| "ffmpeg not installed".to_string())?;
         let meta = self.probe(rel_path, abs_path);
-        let (mut args, engine) = self.build_ffmpeg_args(abs_path, &meta, quality, start_sec, false)?;
+        let (mut args, engine) =
+            self.build_ffmpeg_args(abs_path, &meta, quality, start_sec, force_swdec)?;
 
         args.extend([
             "-movflags".into(),
