@@ -5,9 +5,9 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::index::{
     dir_display_name, file_kind, move_path_any_fs, parent_rel, sanitize_rel_path, unix_now,
@@ -32,6 +32,8 @@ pub fn serve(
         .map_err(|e| format!("failed to bind {}: {}", bind_addr, e))?;
     let started_unix = unix_now();
     let bind_shared = Arc::new(bind_addr.to_string());
+    let usb_io = Arc::new(Mutex::new(Vec::<UsbIoStat>::new()));
+    start_usb_io_sampler(Arc::clone(&usb_io));
     if !quiet {
         eprintln!(
             "quietfm listening on http://{} (transcode={})",
@@ -54,10 +56,11 @@ pub fn serve(
         let act = Arc::clone(&active);
         let last_act = Arc::clone(&last_activity_unix);
         let bind_ref = Arc::clone(&bind_shared);
+        let usb_ref = Arc::clone(&usb_io);
         act.fetch_add(1, Ordering::Relaxed);
         last_act.store(unix_now(), Ordering::Relaxed);
         thread::spawn(move || {
-            let _ = handle_conn(stream, idx, tc, &act, &last_act, &bind_ref, started_unix);
+            let _ = handle_conn(stream, idx, tc, &act, &last_act, &bind_ref, started_unix, &usb_ref);
             last_act.store(unix_now(), Ordering::Relaxed);
             act.fetch_sub(1, Ordering::Relaxed);
         });
@@ -81,6 +84,7 @@ fn handle_conn(
     last_activity_unix: &AtomicU64,
     bind_addr: &str,
     started_unix: u64,
+    usb_io: &Mutex<Vec<UsbIoStat>>,
 ) -> Result<(), ()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
@@ -124,6 +128,7 @@ fn handle_conn(
             active_conns,
             bind_addr,
             started_unix,
+            usb_io,
         ),
         ("GET", "/api/list") => handle_list(&mut stream, &index, &req.query),
         ("GET", "/api/search") => handle_search(&mut stream, &index, &req.query),
@@ -154,6 +159,159 @@ fn handle_conn(
         _ => write_json_err(&mut stream, 404, "not found"),
     }
     Ok(())
+}
+
+#[derive(Clone)]
+struct UsbIoStat {
+    dev: String,
+    mount: String,
+    usb_speed_mbps: u32,
+    max_bps: u64,
+    read_bps: u64,
+    write_bps: u64,
+    bw_pct: u32,
+    io_util_pct: u32,
+}
+
+#[cfg(target_os = "linux")]
+fn detect_usb_speed_mbps(dev: &str) -> Option<u32> {
+    let sys_path = fs::canonicalize(format!("/sys/block/{}", dev)).ok()?;
+    let path_str = sys_path.to_string_lossy();
+    if !path_str.contains("/usb") {
+        return None;
+    }
+    let mut cur = sys_path.as_path();
+    while let Some(parent) = cur.parent() {
+        let sp = cur.join("speed");
+        if let Ok(txt) = fs::read_to_string(&sp) {
+            if let Ok(mbps) = txt.trim().parse::<u32>() {
+                if mbps > 0 {
+                    return Some(mbps);
+                }
+            }
+        }
+        cur = parent;
+    }
+    Some(480)
+}
+
+#[cfg(target_os = "linux")]
+fn usb_effective_max_bps(mbps: u32) -> u64 {
+    if mbps <= 480 {
+        40 * 1024 * 1024 // USB 2.0 (~40 MB/s)
+    } else if mbps <= 5000 {
+        400 * 1024 * 1024 // USB 3.0 / 3.2 Gen1 (~400 MB/s)
+    } else if mbps <= 10000 {
+        950 * 1024 * 1024 // USB 3.2 Gen2 (~950 MB/s)
+    } else {
+        1800 * 1024 * 1024 // USB 3.2 Gen2x2+
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_dev_mount_map() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(txt) = fs::read_to_string("/proc/mounts") else {
+        return map;
+    };
+    for line in txt.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(src) = parts.next() else { continue };
+        let Some(mp) = parts.next() else { continue };
+        if let Some(dev_part) = src.strip_prefix("/dev/") {
+            let base: String = dev_part
+                .chars()
+                .take_while(|c| !c.is_ascii_digit())
+                .collect();
+            if !base.is_empty() && mp.starts_with("/mnt/") {
+                map.entry(base).or_insert_with(|| mp.to_string());
+            }
+        }
+    }
+    map
+}
+
+#[cfg(target_os = "linux")]
+fn read_diskstats_raw() -> HashMap<String, (u64, u64, u64)> {
+    let mut out = HashMap::new();
+    let Ok(txt) = fs::read_to_string("/proc/diskstats") else {
+        return out;
+    };
+    for line in txt.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 13 {
+            continue;
+        }
+        let dev = cols[2];
+        if !dev.starts_with("sd") || dev.chars().last().map(|c| c.is_ascii_digit()).unwrap_or(true) {
+            continue;
+        }
+        let r_sec = cols[5].parse::<u64>().unwrap_or(0);
+        let w_sec = cols[9].parse::<u64>().unwrap_or(0);
+        let io_ms = cols[12].parse::<u64>().unwrap_or(0);
+        out.insert(dev.to_string(), (r_sec, w_sec, io_ms));
+    }
+    out
+}
+
+fn start_usb_io_sampler(shared: Arc<Mutex<Vec<UsbIoStat>>>) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = shared;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        thread::spawn(move || {
+            let mut prev = read_diskstats_raw();
+            let mut prev_t = Instant::now();
+            loop {
+                thread::sleep(Duration::from_secs(2));
+                let now = Instant::now();
+                let dt_ms = now.duration_since(prev_t).as_millis().max(1) as u64;
+                let cur = read_diskstats_raw();
+                let mounts = read_dev_mount_map();
+                let mut stats = Vec::new();
+                let mut devs: Vec<String> = cur.keys().cloned().collect();
+                devs.sort();
+                for dev in devs {
+                    let Some(speed_mbps) = detect_usb_speed_mbps(&dev) else {
+                        continue;
+                    };
+                    let (r2, w2, io2) = cur[&dev];
+                    let (r1, w1, io1) = prev.get(&dev).copied().unwrap_or((r2, w2, io2));
+                    let dr_bytes = r2.saturating_sub(r1).saturating_mul(512);
+                    let dw_bytes = w2.saturating_sub(w1).saturating_mul(512);
+                    let dio_ms = io2.saturating_sub(io1);
+                    let read_bps = dr_bytes.saturating_mul(1000) / dt_ms;
+                    let write_bps = dw_bytes.saturating_mul(1000) / dt_ms;
+                    let total_bps = read_bps.saturating_add(write_bps);
+                    let max_bps = usb_effective_max_bps(speed_mbps);
+                    let bw_pct = if max_bps > 0 {
+                        ((total_bps.saturating_mul(100) + max_bps / 2) / max_bps).min(100) as u32
+                    } else {
+                        0
+                    };
+                    let io_util_pct = ((dio_ms.saturating_mul(100) + dt_ms / 2) / dt_ms).min(100) as u32;
+                    let mount = mounts.get(&dev).cloned().unwrap_or_default();
+                    stats.push(UsbIoStat {
+                        dev,
+                        mount,
+                        usb_speed_mbps: speed_mbps,
+                        max_bps,
+                        read_bps,
+                        write_bps,
+                        bw_pct,
+                        io_util_pct,
+                    });
+                }
+                if let Ok(mut g) = shared.lock() {
+                    *g = stats;
+                }
+                prev = cur;
+                prev_t = now;
+            }
+        });
+    }
 }
 
 struct MountStat {
@@ -298,6 +456,7 @@ fn handle_status(
     active_conns: &AtomicUsize,
     bind_addr: &str,
     started_unix: u64,
+    usb_io: &Mutex<Vec<UsbIoStat>>,
 ) {
     let syncing = index.syncing.load(Ordering::Relaxed);
     let (
@@ -360,10 +519,32 @@ fn handle_status(
     }
     mounts_json.push(']');
 
-    let mut out = String::with_capacity(1280);
+    let usb_list = usb_io.lock().map(|g| g.clone()).unwrap_or_default();
+    let mut usb_json = String::with_capacity(256);
+    usb_json.push('[');
+    for (i, u) in usb_list.iter().enumerate() {
+        if i > 0 {
+            usb_json.push(',');
+        }
+        let _ = write!(
+            usb_json,
+            "{{\"dev\":{},\"mount\":{},\"usb_speed_mbps\":{},\"max_bps\":{},\"read_bps\":{},\"write_bps\":{},\"bw_pct\":{},\"io_util_pct\":{}}}",
+            json_string(&u.dev),
+            json_string(&u.mount),
+            u.usb_speed_mbps,
+            u.max_bps,
+            u.read_bps,
+            u.write_bps,
+            u.bw_pct,
+            u.io_util_pct,
+        );
+    }
+    usb_json.push(']');
+
+    let mut out = String::with_capacity(1536);
     let _ = write!(
         out,
-        "{{\"ok\":true,\"ready\":{},\"syncing\":{},\"root\":{},\"multi_disk\":{},\"disk_count\":{},\"transcode\":{},\"transcode_engine\":{},\"indexed_dirs\":{},\"total_files\":{},\"total_dirs\":{},\"total_size\":{},\"root_hash\":{},\"last_sync_unix\":{},\"loaded_from_manifest\":{},\"thumb_pregen\":{{\"enabled\":{},\"running\":{},\"completed\":{},\"cap_reached\":{},\"total\":{},\"cached\":{},\"generated\":{},\"failed\":{},\"cache_bytes\":{},\"max_bytes\":{}}},\"last_sync\":{{\"mode\":{},\"scope\":{},\"scanned_dirs\":{},\"skipped_dirs\":{},\"changed_dirs\":{},\"elapsed_ms\":{},\"manifest_written\":{},\"finished_unix\":{}}},\"router\":{{\"version\":{},\"pid\":{},\"bind\":{},\"service_uptime_secs\":{},\"sys_uptime_secs\":{},\"cpu_cores\":{},\"load_avg\":{},\"process_rss_kb\":{},\"sys_mem_total_kb\":{},\"sys_mem_avail_kb\":{},\"active_conns\":{},\"active_streams\":{},\"active_hls\":{},\"hw_vaapi\":{},\"mounts\":{}}}}}",
+        "{{\"ok\":true,\"ready\":{},\"syncing\":{},\"root\":{},\"multi_disk\":{},\"disk_count\":{},\"transcode\":{},\"transcode_engine\":{},\"indexed_dirs\":{},\"total_files\":{},\"total_dirs\":{},\"total_size\":{},\"root_hash\":{},\"last_sync_unix\":{},\"loaded_from_manifest\":{},\"thumb_pregen\":{{\"enabled\":{},\"running\":{},\"completed\":{},\"cap_reached\":{},\"total\":{},\"cached\":{},\"generated\":{},\"failed\":{},\"cache_bytes\":{},\"max_bytes\":{}}},\"last_sync\":{{\"mode\":{},\"scope\":{},\"scanned_dirs\":{},\"skipped_dirs\":{},\"changed_dirs\":{},\"elapsed_ms\":{},\"manifest_written\":{},\"finished_unix\":{}}},\"router\":{{\"version\":{},\"pid\":{},\"bind\":{},\"service_uptime_secs\":{},\"sys_uptime_secs\":{},\"cpu_cores\":{},\"load_avg\":{},\"process_rss_kb\":{},\"sys_mem_total_kb\":{},\"sys_mem_avail_kb\":{},\"active_conns\":{},\"active_streams\":{},\"active_hls\":{},\"hw_vaapi\":{},\"mounts\":{},\"usb_io\":{}}}}}",
         ready,
         syncing,
         json_string(&index.root.to_string_lossy()),
@@ -411,8 +592,18 @@ fn handle_status(
         active_hls,
         transcoder.hw_vaapi,
         mounts_json,
+        usb_json,
     );
-    write_json(stream, 200, &out);
+    write_response(
+        stream,
+        200,
+        "application/json; charset=utf-8",
+        out.as_bytes(),
+        &[
+            ("Cache-Control", "no-store"),
+            ("Access-Control-Allow-Origin", "*"),
+        ],
+    );
 }
 
 fn handle_list(stream: &mut TcpStream, index: &Arc<FileIndex>, query: &HashMap<String, String>) {

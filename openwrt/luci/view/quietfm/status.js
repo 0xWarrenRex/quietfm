@@ -121,6 +121,43 @@ function renderStatusContent(data) {
 		]));
 	}
 
+	if (r && Array.isArray(r.usb_io) && r.usb_io.length > 0) {
+		var usbRows = [
+			E('div', { 'class': 'tr table-titles' }, [
+				E('div', { 'class': 'th' }, '设备 / 挂载点'),
+				E('div', { 'class': 'th' }, 'USB 规格'),
+				E('div', { 'class': 'th' }, '实时读 / 写'),
+				E('div', { 'class': 'th' }, '带宽上限占比'),
+				E('div', { 'class': 'th' }, 'I/O 繁忙度 (util)')
+			])
+		];
+		r.usb_io.forEach(function(u) {
+			var mbps = Number(u.usb_speed_mbps) || 0;
+			var spec = mbps <= 480 ? 'USB 2.0 480M' : (mbps <= 5000 ? 'USB 3.0 5G' : (mbps <= 10000 ? 'USB 3.2 10G' : 'USB 3.2 20G+'));
+			var bwPct = Number(u.bw_pct) || 0;
+			var utilPct = Number(u.io_util_pct) || 0;
+			var barColor = bwPct >= 90 ? '#dc2626' : (bwPct >= 70 ? '#d97706' : '#2563eb');
+			usbRows.push(E('div', { 'class': 'tr' }, [
+				E('div', { 'class': 'td' }, (u.mount || ('/dev/' + u.dev)) + ' (' + u.dev + ')'),
+				E('div', { 'class': 'td' }, spec),
+				E('div', { 'class': 'td' }, '读 ' + fmtBytes(u.read_bps || 0) + '/s · 写 ' + fmtBytes(u.write_bps || 0) + '/s'),
+				E('div', { 'class': 'td' }, [
+					E('div', { 'style': 'display:flex;align-items:center;gap:8px;' }, [
+						E('div', { 'style': 'flex:1;min-width:80px;height:8px;background:#8883;border-radius:999px;overflow:hidden;' }, [
+							E('div', { 'style': 'height:100%;width:' + bwPct + '%;background:' + barColor + ';' })
+						]),
+						E('span', {}, bwPct + '%')
+					])
+				]),
+				E('div', { 'class': 'td' }, utilPct + '%')
+			]));
+		});
+		nodes.push(E('div', { 'class': 'cbi-section' }, [
+			E('h3', {}, 'USB 磁盘 I/O 实时吞吐'),
+			E('div', { 'class': 'table' }, usbRows)
+		]));
+	}
+
 	return nodes;
 }
 

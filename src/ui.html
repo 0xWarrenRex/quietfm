@@ -3762,6 +3762,38 @@ dialog#dlg-preview.image-fullscreen.hud-dim .img-page-cap {
       row.append(top, bar);
       mountsEl.appendChild(row);
     }
+
+    const fmtUsbSpec = (mbps) => {
+      mbps = Number(mbps) || 0;
+      if (mbps <= 480) return 'USB 2.0 480M';
+      if (mbps <= 5000) return 'USB 3.0 5G';
+      if (mbps <= 10000) return 'USB 3.2 10G';
+      return 'USB 3.2 20G+';
+    };
+
+    for (const u of (r.usb_io || [])) {
+      const row = document.createElement('div');
+      row.className = 'rstat-mount-row';
+      const top = document.createElement('div');
+      top.className = 'rstat-mount-top';
+      const pEl = document.createElement('span');
+      pEl.className = 'rstat-mount-path';
+      pEl.textContent = `${u.mount || ('/dev/' + u.dev)} (${u.dev} · ${fmtUsbSpec(u.usb_speed_mbps)})`;
+      const uEl = document.createElement('span');
+      const bwPct = Number(u.bw_pct) || 0;
+      const utilPct = Number(u.io_util_pct) || 0;
+      uEl.textContent = `读 ${fmtBytes(u.read_bps || 0)}/s · 写 ${fmtBytes(u.write_bps || 0)}/s · 占比 ${bwPct}% · util ${utilPct}%`;
+      top.append(pEl, uEl);
+      const bar = document.createElement('div');
+      bar.className = 'rstat-bar';
+      const fill = document.createElement('i');
+      fill.style.width = `${Math.max(bwPct, 0)}%`;
+      if (bwPct >= 90) fill.style.background = '#dc2626';
+      else if (bwPct >= 70) fill.style.background = '#d97706';
+      bar.appendChild(fill);
+      row.append(top, bar);
+      mountsEl.appendChild(row);
+    }
   }
 
   async function refreshRouterStatusModal() {
